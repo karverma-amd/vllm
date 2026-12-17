@@ -281,6 +281,12 @@ class ModelState(ABC):
         the speculator."""
         return False
 
+    def step_runs_eagerly(self, batch_req_state: Any) -> bool:
+        """Whether the model serves this scheduled batch itself, outside the
+        runner's CUDA graphs (the model then owns the step's launches and
+        their replay). Decided from host state, alike on every rank."""
+        return False
+
     def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
         """Wrap or replace the default sampler.
 

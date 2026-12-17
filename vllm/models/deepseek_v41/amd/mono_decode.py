@@ -505,6 +505,16 @@ class MonoDecodeLayer:
             return None
         from vllm.platforms.rocm import get_cdna_version
 
+        if get_cdna_version() == 5:
+            # gfx1250: decode is one step kernel for the whole model
+            # (mono/gfx1250), not a kernel a layer; the layers keep vLLM's
+            # regular path for every step it does not take.
+            from vllm.models.deepseek_v41.amd.mono.gfx1250 import seam
+
+            why = seam.deployment_refusal(vllm_config)
+            if why is not None:
+                raise ValueError(f"--monokernel on gfx1250: {why}.")
+            return None
         # the deployment: an explicit opt-in that cannot run is an error
         why = None
         if get_cdna_version() not in CDNA_VERSIONS:

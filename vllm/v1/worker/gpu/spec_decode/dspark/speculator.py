@@ -90,6 +90,17 @@ class DSparkSpeculator(DFlashSpeculator):
         # Whether the markov bias is fused into the Gumbel sample kernel.
         self._fuse_markov_bias: bool = False
 
+    def propose(self, input_batch, *args, **kwargs) -> torch.Tensor:
+        # A draft model that already drew this batch's drafts (the step
+        # kernel of DeepSeek-V4.1 on gfx1250) hands them over.
+        step_drafts = getattr(self.model, "step_drafts", None)
+        drafts = step_drafts(input_batch) if step_drafts is not None else None
+        if drafts is None:
+            return super().propose(input_batch, *args, **kwargs)
+        num_reqs = input_batch.num_reqs
+        self.draft_tokens[:num_reqs].copy_(drafts)
+        return self.draft_tokens[:num_reqs]
+
     def load_model(self, target_model: torch.nn.Module) -> None:
         super().load_model(target_model)
         tp_size = get_tp_group().world_size
