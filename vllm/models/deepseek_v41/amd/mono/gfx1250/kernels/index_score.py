@@ -24,7 +24,7 @@ from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import device as hx
 from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import dims as D
 from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import index_plan as IP
 from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import topk as TK
-from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels.attention import CTAS, T
+from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels.attention import kv_rec_of, CTAS, T
 
 F32, I32, I64 = fx.Float32, fx.Int32, fx.Int64
 HEADS, DIM = D.INDEX_HEADS, D.INDEX_DIM
@@ -76,6 +76,28 @@ def stage_q_slots(c, sm, t, rows):
     if fx.const_expr(c["ifp4"]):
         hx.lstore(sm + O_Q + su * (HEADS * DIM) + QS_OFF + hu * 4, sv)
     hx.lstore(sm + O_W + su * (HEADS * 4) + hu * 4, wv)
+
+
+def fp8_key(c, flat, l):
+    """(plain python) FP8 key row flat's B operand for lane l (its 64 bytes: dims 16 j .. 16 j + 15, j = l // 16 + 2 cc)
+    and its fp32 power-of-two scale. The product's plane: 8-row tiles of 1056 B (dims 16 j .. of tile row tt at
+    128 j + 16 tt, the scales at 1024 + 4 tt). vLLM's indexer K cache (kv_rec builds): flat = block * rpp + p, a block of
+    rpp = 1 << msh keys at iplane + block * istr, 16-key x 16-dim value tiles (dims 16 j .. of key p at
+    (p // 16) 2048 + 256 j + 16 (p % 16)), then the keys' scales at 128 rpp + 4 p."""
+    if kv_rec_of(c):
+        f = I32(flat)
+        sh = c["msh"]
+        off = f & ((I32(1) << sh) - 1)
+        kbase = c["iplane"] + i64(f >> sh) * c["istr"]
+        kval = kbase + i64((off // 16) * (16 * DIM) + (off % 16) * 16)
+        kp = [hx.gload(kval + i64(((l // 16) + 2 * cc) * 256), I32, 4) for cc in range(4)]
+        ks = hx.gload(kbase + i64((I32(DIM) << sh) + off * 4), F32)
+    else:
+        kbase = c["iplane"] + (flat // 8) * 1056
+        tt = flat % 8
+        kp = [hx.gload(kbase + i64(((l // 16) + 2 * cc) * 128) + tt * 16, I32, 4) for cc in range(4)]
+        ks = hx.gload(kbase + 1024 + tt * 4, F32)
+    return fx.Vector.from_elements([kp[cc][e] for cc in range(4) for e in range(4)], I32), ks
 
 
 def fp4_key(c, flat, l):
@@ -392,11 +414,9 @@ def stage_score_any(c, isrx):
                         kbs.append(kv4)
                         kss.append(ks4)
                     else:
-                        kbase = c["iplane"] + (flat // 8) * 1056
-                        tt = flat % 8
-                        kp = [hx.gload(kbase + i64(((l // 16) + 2 * cc) * 128) + tt * 16, I32, 4) for cc in range(4)]
-                        kbs.append(fx.Vector.from_elements([kp[cc][e] for cc in range(4) for e in range(4)], I32))
-                        kss.append(hx.gload(kbase + 1024 + tt * 4, F32))
+                        kb8, ks8 = fp8_key(c, flat, l)
+                        kbs.append(kb8)
+                        kss.append(ks8)
                     cols.append(col)
                 qvs = []
                 hwvs = []
@@ -438,10 +458,7 @@ def _grouped_key(c, flat, l):
     """(plain python: outside the AST rewriter) key row flat's B operand and scale for the grouped scorer."""
     if c["ifp4"]:
         return fp4_key(c, flat, l)
-    kbase = c["iplane"] + (flat // 8) * 1056
-    tt = flat % 8
-    kp = [hx.gload(kbase + i64(((l // 16) + 2 * cc) * 128) + tt * 16, I32, 4) for cc in range(4)]
-    return fx.Vector.from_elements([kp[cc][e] for cc in range(4) for e in range(4)], I32), hx.gload(kbase + 1024 + tt * 4, F32)
+    return fp8_key(c, flat, l)
 
 
 # the grouped scorer's code -> L2 just before it waits for its query (device.code_prefetch_near, bounded by the launch's

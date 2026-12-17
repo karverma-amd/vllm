@@ -71,7 +71,7 @@ TAIL_L2_ONE_IN = 16
 
 
 @ASTRewriter.transform
-def target(tp, t, b, sm, tc, recv, rank, head_d=4, ctx=None, T=None, kv_fp4=False, codeend=None, done=True, tep=None):
+def target(tp, t, b, sm, tc, recv, rank, head_d=4, ctx=None, T=None, kv_fp4=False, codeend=None, done=True, tep=None, kv_rec=False):
     P = {k: tptr(tp, k) for k in ('xh', 'hw', 'logits', 's0', 's1', 's2', 's3', 'sids', 'dids', 'outtok', 'verdict', 'anc')}
     if fx.const_expr(codeend is not None):   # the head's and the sampling's code -> L2 (see TAIL_L2_KB)
         pc0 = hx.getpc()
@@ -87,7 +87,7 @@ def target(tp, t, b, sm, tc, recv, rank, head_d=4, ctx=None, T=None, kv_fp4=Fals
     if b >= SF.ROWS * SF.CPR:
         if fx.const_expr(ctx is not None):
             # (ctx TP, with the step epoch) main_proj split over the ranks, its columns exchanged in the receive halves
-            CX.ctx_split(ctx, t, b, T, tc + i64(LY.CTX_SPLIT), SF.ROWS * SF.CPR, CX.CTAS - SF.ROWS * SF.CPR, kv_fp4,
+            CX.ctx_split(ctx, t, b, T, tc + i64(LY.CTX_SPLIT), SF.ROWS * SF.CPR, CX.CTAS - SF.ROWS * SF.CPR, kv_fp4, kv_rec=kv_rec,
                          **({} if tep is None else dict(recv=recv, rank=rank, tag=hx.epoch32(tep, fx.Int32(CX_TAG_LAYER), 0))))
         # (dpre3) D's pre-verdict part on the first draft-context CTA after its ctx_split (it finishes ~10 us before the
         # sampling's last handoff): P4's handoff count -> the global buffer (rec2) + a count CTA 0's D waits on

@@ -28,7 +28,7 @@ from flydsl.expr import gpu, range_constexpr
 from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import device as hx
 from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import dims as D
 from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import attention as AS_
-from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels.attention import CTAS, QL, HID, T, NORM_EPS, ld_op, mx_loop, rope_cs, rsq
+from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels.attention import rope_ld, CTAS, QL, HID, T, NORM_EPS, ld_op, mx_loop, rope_cs, rsq
 
 F32, I32, BF16 = fx.Float32, fx.Int32, fx.BFloat16
 HEADS, DIM = D.INDEX_HEADS, D.INDEX_DIM
@@ -83,8 +83,8 @@ def stage_iq(c):
         csn = []
 
         def cs_loads():
-            csn.extend([(hx.gload(c["rcos"] + (pv[i] * 32 + i64(fi)) * 2, BF16).to(F32),
-                         hx.gload(c["rsin"] + (pv[i] * 32 + i64(fi)) * 2, BF16).to(F32)) for i in range(8)])
+            csn.extend([(rope_ld(c, "rcos", pv[i], fi).to(F32),
+                         rope_ld(c, "rsin", pv[i], fi).to(F32)) for i in range(8)])
 
         acc = mx_loop(QL // 128, fa, fb, mid=cs_loads)
         s6_ = AS_.a2_ss_red(c, ssl_)
