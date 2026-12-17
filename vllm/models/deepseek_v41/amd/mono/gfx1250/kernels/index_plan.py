@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-# Ported from ROCm/ATOM e136fee24 (pull request 4540): atom/models/deepseek_v41/mono/gfx1250/kernels/index_plan.py
+# Ported from ROCm/ATOM c7217c23f (pull request 4542): atom/models/deepseek_v41/mono/gfx1250/kernels/index_plan.py
+# ruff: noqa
+# fmt: off
 """The indexer's per-step arithmetic, defined once: the selection tree (lists a level, a list's inputs, task counts),
 the REINDEX layer's compacted context and key rows, and the scorer's task split.
 
@@ -99,12 +101,3 @@ def score_sub(TR, ctas):
 def score_tasks(cx, tcols):
     """Scorer tasks of a token with cx columns: none while the selection takes every column (cx <= TOPK)."""
     return (cx > TOPK).select((cx + (tcols - 1)) // tcols, I32(0))
-
-
-def rs_rows(TR, o, tp, rpr=6):
-    """(idx-dedup rank split, Python ints) rank o's rows of the indexer chain: (first row, row count). The requests (rpr
-    rows each, in order) go to the ranks in contiguous runs, the lower ranks taking the extra ones (rank 0 the most:
-    ceil(nreq / tp)); every row is on exactly one rank."""
-    nreq = TR // rpr
-    cnt = [-(-(nreq - p) // tp) for p in range(tp)]
-    return rpr * sum(cnt[:o]), rpr * cnt[o]

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-# Ported from ROCm/ATOM e136fee24 (pull request 4540): atom/models/deepseek_v41/mono/gfx1250/kernels/markov.py
+# Ported from ROCm/ATOM c7217c23f (pull request 4542): atom/models/deepseek_v41/mono/gfx1250/kernels/markov.py
 # ruff: noqa
 # fmt: off
 """Markov draft-block sampling with the recipe's probabilistic drafting (ATOM dspark_prob_sample.prob_markov_sample): a T > 0
@@ -13,7 +13,7 @@ DSpark draft-block sampling (Markov head) on vocab-sharded draft logits, 4 ranks
 ATOM dspark._head_and_sample_sharded + dspark_markov_argmax_tp: for k = 0..4 (block positions),
   logits_k[b] = base[b, k] + W1[x_{k-1}[b]] @ W2^T ,  x_k[b] = argmax (lowest index on ties),  x_{-1} = anchor;
 W1, W2 [V, 256] bf16 replicated; each rank scores its 32320-row W2 shard against its base-logit shard and the ranks exchange
-(max, id) per request. Here: per round, 8 W1 rows staged in LDS (B operand, rows 8..15 zero; nreq > 8 (c16 wide steps): rows 8..nreq-1 staged too), every wave one 16-row W2 tile
+(max, id) per request. Here: per round, 8 W1 rows staged in LDS (B operand, rows 8..15 zero), every wave one 16-row W2 tile
 (A operand, 8 bf16 WMMA 16x16x32), + base logits, packed (ordered key, ~id) max in LDS -> one global atomic max a CTA and
 request -> count -> CTA 0 (alone waiting for the count) pushes the 8 rank maxima to the peers and to this rank's own slot
 (tagged 16 B) -> every CTA polls and takes the max in rank order -> x_k stays in LDS for the next round; CTA 0 writes ids and
@@ -44,10 +44,7 @@ LX = 16 * ES                      # LDS: x_{k-1} ids [8] i32
 LB = LX + 64                      # LDS: per-request CTA best [8] i64
 LP = LB + 64                      # LDS: per-source maxima [TP][8] i64
 LF = LP + D.TP * NREQ * 8            # (mkvd) LDS: this CTA completed the round's count (i32)
-# (wide steps) LB holds NREQ i64 (128 B at NREQ 16): requests 8..15's best words ran into LP at LB + 64. The wide steps' words are laid out from NREQ; TR <= 8 keeps the c1 offsets above (its requests are < 8).
-LPW = LB + 8 * NREQ
-LFW = LPW + D.TP * NREQ * 8
-LDS = LFW + 16
+LDS = LF + 16
 MBZ = 16384                       # (M1) LDS: the rows' base logits of every position [TB][256][8] f32 (40 KB)
 assert LDS <= MBZ, "LDS: the Markov words past the base-logit area"
 F32, I32, BF16 = fx.Float32, fx.Int32, fx.BFloat16
@@ -74,30 +71,17 @@ def head_local(t):
     hx.bar()
 
 
-@ASTRewriter.transform
-def _tok_guard(x):
-    """(draft-owner, tr54-fault follow-up; DIAG builds only -- a delivery build traces no code here) the draft token id x read from
-    LDS LX (the anchors, then each round's winner 0xFFFFFFFF - low32 of the rank maxima) must be in [0, VOCAB): out of range ->
-    STOP + this CTA's failure record (site SITE_MK_TOK, extra x) and x clamped to 0 for the W1 row address (no wild global read)."""
-    if fx.const_expr(hx.DIAG):
-        bad = (x < I32(0)) | (x >= I32(D.VOCAB))
-        hx.poll_fail(bad, hx.SITE_MK_TOK, x)
-        x = bad.select(I32(0), x)
-    return x
-
-
 def roff(k, src, req):
     return (i64(k * D.TP + src) * NREQ + i64(req)) * 16
 
 
 @ASTRewriter.transform
 def markov_once(base, anchors, w1, w2s, ids_out, emb_out, best, cnt, recv, rank, tag0, t, b, sm, sp=None, qlog=None, qids=None,
-                ids64=None, TPC=8, nreq=8):
+                ids64=None, TPC=8):
     t = hx.opaque_v(t)
     b = hx.opaque_s(b)
     w = t // 32
     l = t % 32
-    LPx, LFx = (LPW, LFW) if hx.WIDE_STEP else (LP, LF)   # (python, trace time) the wide steps' NREQ-derived words, or the c1 offsets
     # (dhm) TPC: the draft head's tiles a CTA (head.tpc_of; TP4: 8, as before): CTA b's waves 0 .. TPC - 1 take the head's tiles TPC b .. TPC b + TPC - 1
     # (the ones it wrote), the others repeat the last (inactive)
     if fx.const_expr(TPC == 8):
@@ -137,14 +121,7 @@ def markov_once(base, anchors, w1, w2s, ids_out, emb_out, best, cnt, recv, rank,
         # stage W1[x_{k-1}] rows (the W2 tile: loaded before the rounds)
         req = t // 32
         x = hx.lload(sm + LX + req * 4, I32)
-        x = _tok_guard(x)
         hx.lstore(sm + req * ES + (t % 32) * 16, hx.gload(w1 + (i64(x) * RK + i64((t % 32) * 8)) * 2, BF16, 8))
-        if fx.const_expr(nreq > 8):   # (mtp-accept mk16) requests 8 .. nreq - 1: their W1[x_{k-1}] rows into B rows 8.. (were the zeroed padding)
-            req2 = t // 32 + 8
-            if req2 < nreq:
-                x_2 = hx.lload(sm + LX + req2 * 4, I32)
-                x_2 = _tok_guard(x_2)
-                hx.lstore(sm + req2 * ES + (t % 32) * 16, hx.gload(w1 + (i64(x_2) * RK + i64((t % 32) * 8)) * 2, BF16, 8))
         if t < NREQ:
             hx.lstore(sm + LB + t * 8, I64MIN())
         hx.bar()
@@ -180,18 +157,18 @@ def markov_once(base, anchors, w1, w2s, ids_out, emb_out, best, cnt, recv, rank,
         # (mkvd) the CTA completing the round's count (its add returns 255) has every CTA's atomic max in best: it pushes the
         # rank's maxima to every rank (itself included) -- no wait_count poll by CTA 0 on the round's chain
         if t == 0:
-            hx.lstore(sm + LFx, (hx.atomic_add(cnt + i64(k) * 16, 1) == I32(255)).select(I32(1), I32(0)))
+            hx.lstore(sm + LF, (hx.atomic_add(cnt + i64(k) * 16, 1) == I32(255)).select(I32(1), I32(0)))
         hx.bar()
         tag = tag0 + k
-        lastc = hx.lload(sm + LFx, I32) != I32(0)
+        lastc = hx.lload(sm + LF, I32) != I32(0)
         if lastc:
             if t < NREQ:
                 hx.acquire_se()
                 mine = hx.gload(best + i64(k * NREQ + t) * 8, fx.Int64, scope="agent")
-                hx.lstore(sm + LPx + (rank * NREQ + t) * 8, mine)
-                v = hx.unit2(I32(mine & fx.Int64(0xFFFFFFFF)), I32(mine >> 32), tag)   # (cN R1) {lo, tag, hi, tag}
+                hx.lstore(sm + LP + (rank * NREQ + t) * 8, mine)
+                v = fx.Vector.from_elements([I32(mine & fx.Int64(0xFFFFFFFF)), I32(mine >> 32), I32(0), I32(tag)], I32)
                 for o in range_constexpr(D.TP):
-                    hx.xstore16(recv[o] + roff(k, rank, t), v)
+                    hx.gstore(recv[o] + roff(k, rank, t), v, nt=True)
         # q's pre-temperature logits, 8 consecutive columns a lane -- stored here, past the count and CTA 0's push, not before
         # the local maximum (~1 MB a round over the CTAs: there they held the round's computation 1.5 -> 1.0 us, draft-tail fixture)
         if fx.const_expr(qlog is not None):
@@ -200,15 +177,15 @@ def markov_once(base, anchors, w1, w2s, ids_out, emb_out, best, cnt, recv, rank,
                 hx.gstore(qa, fx.Vector.from_elements(zs[:4], F32))
                 hx.gstore(qa + i64(16), fx.Vector.from_elements(zs[4:], F32))
         src = t // NREQ
-        if (t < D.TP * NREQ) & ((src != rank) | (hx.lload(sm + LFx, I32) == I32(0))):
-            got = poll_unit(recv[rank] + roff(k, src, t % NREQ), tag, site=9, words=2)
-            hx.lstore(sm + LPx + t * 8, got[0])
-            hx.lstore(sm + LPx + t * 8 + 4, got[1])
+        if (t < D.TP * NREQ) & ((src != rank) | (hx.lload(sm + LF, I32) == I32(0))):
+            got = poll_unit(recv[rank] + roff(k, src, t % NREQ), tag, site=9)
+            hx.lstore(sm + LP + t * 8, got[0])
+            hx.lstore(sm + LP + t * 8 + 4, got[1])
         hx.bar_lds()   # (nsw3) LDS only: CTA 0's push and qlog need no local drain (readers: peers by tag, later stages)
         if t < NREQ:
             g = I64MIN()
             for o in range_constexpr(D.TP):
-                g = fx.max(g, hx.lload(sm + LPx + (o * NREQ + t) * 8, fx.Int64))
+                g = fx.max(g, hx.lload(sm + LP + (o * NREQ + t) * 8, fx.Int64))
             xi = c32(0xFFFFFFFF) - I32(g & fx.Int64(0xFFFFFFFF))
             hx.lstore(sm + LX + t * 4, xi)
             if b == 0:
@@ -220,16 +197,8 @@ def markov_once(base, anchors, w1, w2s, ids_out, emb_out, best, cnt, recv, rank,
         hx.bar()
         if b == 0:   # W1[x_k] rows for the confidence head: [req][k][256] bf16
             x2 = hx.lload(sm + LX + req * 4, I32)
-            x2 = _tok_guard(x2)
             hx.gstore(emb_out + (i64(req * TB + k) * RK + i64((t % 32) * 8)) * 2,
                       hx.gload(w1 + (i64(x2) * RK + i64((t % 32) * 8)) * 2, BF16, 8))
-            if fx.const_expr(nreq > 8):   # (mtp-accept mk16) requests 8 .. nreq - 1
-                req2e = t // 32 + 8
-                if req2e < nreq:
-                    x2e = hx.lload(sm + LX + req2e * 4, I32)
-                    x2e = _tok_guard(x2e)
-                    hx.gstore(emb_out + (i64(req2e * TB + k) * RK + i64((t % 32) * 8)) * 2,
-                              hx.gload(w1 + (i64(x2e) * RK + i64((t % 32) * 8)) * 2, BF16, 8))
 
 
 def build(rank, rep=1):

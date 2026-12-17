@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-# Ported from ROCm/ATOM e136fee24 (pull request 4540): atom/models/deepseek_v41/mono/gfx1250/kernels/layout.py
+# Ported from ROCm/ATOM c7217c23f (pull request 4542): atom/models/deepseek_v41/mono/gfx1250/kernels/layout.py
+# ruff: noqa
+# fmt: off
 """The step kernel's device-wide counters and its fixed LDS regions (byte offsets).
 
 Counters live in the ``cnt`` buffer (zeroed every step by the host): one block of LAYER_BYTES per layer (target layers,

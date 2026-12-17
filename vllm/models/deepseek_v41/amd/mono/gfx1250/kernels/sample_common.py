@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-# Ported from ROCm/ATOM e136fee24 (pull request 4540): atom/models/deepseek_v41/mono/gfx1250/kernels/sample_common.py
+# Ported from ROCm/ATOM c7217c23f (pull request 4542): atom/models/deepseek_v41/mono/gfx1250/kernels/sample_common.py
 # ruff: noqa
 # fmt: off
 """The 4-rank top-p sampling of the step tail (vocab-sharded logits, one GPU a rank), and the helpers sample / markov
@@ -138,18 +138,8 @@ HB_END = HB + D.TP * NB * 4   # the records' end (the next LDS area starts here)
 HIST_PASSES = -(-D.TP * 86 // 256)   # 256-thread passes over the TP * 86 histogram units (TP4: 2)
 
 
-def geom(TR):
-    """(rows, CPR) of a sampling pass for a step of TR target rows: TR rows x CPR CTAs <= 192 (CTAs 192.. run the draft
-    context meanwhile), CPR a power of two <= 32 (the row folds are xor butterflies). TR = 6: (6, 32), as c1."""
-    rows = max(TR, ROWS)
-    cpr = 1
-    while cpr * 2 <= CPR and cpr * 2 * rows <= ROWS * CPR:
-        cpr *= 2
-    return rows, cpr
-
-
-def roff(p, src, row, u, rows=ROWS):   # (c4) rows: the pass's row count (geom(TR)); the TP ranks' slots of a pass are D.TP x rows units
-    return (i64(p * D.TP + src) * rows + i64(row)) * (UNITS * 16) + i64(u) * 16
+def roff(p, src, row, u):
+    return (i64(p * D.TP + src) * ROWS + i64(row)) * (UNITS * 16) + i64(u) * 16
 
 
 def zload(base, c0, CH, V, t, k, invT):
@@ -160,39 +150,36 @@ def zload(base, c0, CH, V, t, k, invT):
 
 
 @ASTRewriter.transform
-def poll_unit(addr, tag, site=3, words=3):
-    """(cN R1 + rxsys) polls the whole 16 B unit at addr (system scope) until it is complete for tag (hx.unit_ok: words 3 ->
-    the mixed tag word, words 2 -> both 8 B tags), then returns its data words (list): the words returned are the words
-    checked (one read; a torn unit is re-polled)."""
-    t0 = hx.clock()
-    v_ = hx.ld16_sys(addr)
-    g_ = [v_[0], v_[1], v_[2], v_[3]]
-    bad_ = hx.unit_ok(g_, tag, words).select(I32(0), I32(1))
+def poll_unit(addr, tag, site=3):
+    t0 = fx.Int64(0)   # (C2 stopiter) a round count, not the clock
+    ts_w = fx.Int64(0)   # (C2b) wall start, read at round 256
+    el_w = fx.Int64(0)   # (C2b) wall elapsed, every 256th round
+    bad_ = (hx.gload(addr + i64(12), I32, nt=True) != tag).select(I32(1), I32(0))
     st_ = I32(0)
-    while (bad_ != 0) & (hx.clock() - t0 < fx.Int64(hx.POLL_TICKS)) & (st_ == fx.Int32(0)):
+    while (bad_ != 0) & (el_w < fx.Int64(hx.POLL_TICKS)) & (st_ == fx.Int32(0)):
         hx.s_sleep(0)
-        st_ = hx._stop_due(st_, t0, hx.SITE_SAMPLE_UNIT)
-        v_ = hx.ld16_sys(addr)
-        g_ = [v_[0], v_[1], v_[2], v_[3]]
-        bad_ = hx.unit_ok(g_, tag, words).select(I32(0), I32(1))
+        t0 = t0 + fx.Int64(1)
+        ts_w = hx._wall_start(ts_w, t0)
+        el_w = hx._wall_el(el_w, t0, ts_w)
+        st_ = hx._stop_due_n(st_, t0)
+        bad_ = (hx.gload(addr + i64(12), I32, nt=True) != tag).select(I32(1), I32(0))
     hx._stop_mark((bad_ != 0) & (st_ == fx.Int32(0)))
-    hx.poll_fail_w((bad_ != 0) & (st_ == fx.Int32(0)), hx.SITE_SAMPLE_UNIT, fx.Int32(site))   # (cN stopmark) extra: the caller's site argument
-    return hx.unit_words(g_, words)
+    return hx.gload(addr, I32, 4, nt=True)
 
 
 @ASTRewriter.transform
 def xchg_scalar(recv, rank, p, row, c, t, sm, w0, w1, tag):
     """(w0, w1) i32 words of this rank's row record -> LDS HB + src * 8 for src 0..TP-1 (own written directly)."""
     if (c == 0) & (t == 0):
-        v = hx.unit2(w0, w1, tag)   # (cN R1) {w0, tag, w1, tag}
+        v = fx.Vector.from_elements([w0, w1, I32(0), I32(tag)], I32)
         for o in range_constexpr(D.TP):
             if fx.const_expr(o != rank):
-                hx.xstore16(recv[o] + roff(p, rank, row, 0), v)
+                hx.gstore(recv[o] + roff(p, rank, row, 0), v, nt=True)
     if t == rank:
         hx.lstore(sm + HB + t * 8, w0)
         hx.lstore(sm + HB + t * 8 + 4, w1)
     if (t < D.TP) & (t != rank):
-        got = poll_unit(recv[rank] + roff(p, t, row, 0), tag, words=2)
+        got = poll_unit(recv[rank] + roff(p, t, row, 0), tag)
         hx.lstore(sm + HB + t * 8, got[0])
         hx.lstore(sm + HB + t * 8 + 4, got[1])
     hx.bar_lds()   # (nsw3) LDS only: the pushes need no local drain
@@ -207,10 +194,10 @@ def xchg_hist(recv, rank, p, row, c, t, sm, tag, mid=None):
             bi = fx.min(t * 3 + k, I32(NB - 1))
             vv = hx.lload(sm + bi * 4, F32)
             vs.append((t * 3 + k < NB).select(vv, F32(0.0)).bitcast(I32))
-        v = hx.unit3(vs[0], vs[1], vs[2], tag)   # (cN R1) mixed tag word
+        v = fx.Vector.from_elements([vs[0], vs[1], vs[2], I32(tag)], I32)
         for o in range_constexpr(D.TP):
             if fx.const_expr(o != rank):
-                hx.xstore16(recv[o] + roff(p, rank, row, t), v)
+                hx.gstore(recv[o] + roff(p, rank, row, t), v, nt=True)
     hx.lstore(sm + HB + (rank * NB + t) * 4, hx.lload(sm + t * 4, F32))
     if fx.const_expr(mid is not None):   # other work (all threads) while the peers' histograms travel
         mid()

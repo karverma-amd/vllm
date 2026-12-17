@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-# Ported from ROCm/ATOM e136fee24 (pull request 4540): atom/models/deepseek_v41/mono/gfx1250/kernels/moe_plan.py
+# Ported from ROCm/ATOM c7217c23f (pull request 4542): atom/models/deepseek_v41/mono/gfx1250/kernels/moe_plan.py
+# ruff: noqa
+# fmt: off
 """The routed MoE's per-step work split, defined once: which CTA / wave runs which UG unit, and where the shared
 expert's units go. Called by the kernel on traced Int32 / trace-time Python ints and by the CPU test on Python ints
 (the same code). Only non-negative operands reach ``//``."""

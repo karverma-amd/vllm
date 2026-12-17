@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-# Ported from ROCm/ATOM e136fee24 (pull request 4540): atom/models/deepseek_v41/mono/gfx1250/kernels/topk.py
+# Ported from ROCm/ATOM c7217c23f (pull request 4542): atom/models/deepseek_v41/mono/gfx1250/kernels/topk.py
 # ruff: noqa
 # fmt: off
 """The indexer's selection: exact top-k of up to 8192 fp32 values a CTA (aiter top_k_per_row_decode(stable=True): the
@@ -18,7 +18,6 @@ from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import device as hx
 from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import dims as D
 from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import index_plan as IP
 from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels.attention import T
-from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels.rows import SERVE_MAX_ROWS
 
 I32, F32 = fx.Int32, fx.Float32
 THREADS, WAVES = D.THREADS, D.WAVES
@@ -86,10 +85,9 @@ def block_excl_scan(v, lane, wave, buf):
 
 
 O_OUT = LDS_BYTES                        # lds_topk's staged outputs (k <= 2048: (bits, i) pairs)
-RW = 64 if SERVE_MAX_ROWS <= 64 else 128   # (c16) words of a per-row array (rows lane, lane + 32; TR > 64: three lane groups, 128)
 O_CNT = O_OUT + 2048 * 8                 # stage_select_any's per-row task counts [TR]
-O_RBD = O_CNT + RW * 4                   # stage_select_any's per-row bound, batch slot and input count [TR] each
-LDS_BYTES2 = O_RBD + 3 * RW * 4
+O_RBD = O_CNT + 64 * 4                   # stage_select_any's per-row bound, batch slot and input count [TR] each
+LDS_BYTES2 = O_RBD + 3 * 64 * 4
 
 
 # (v7) lds_topk's histogram copies, their merged bins, the block scan's wave totals (past LDS_BYTES2)
@@ -273,77 +271,21 @@ def _n_of_rt(c, mode, tok, bd):
     return nx
 
 
-# ---- (idx-dedup) the indexer rank split: each rank selects only its rows (index_plan.rs_rows), pushes every pick's irow
-# word to the other ranks' exchange area (one LL word {irow, tag}, system scope, a word a pick), and copies the other
-# ranks' rows from its own area into its irow before the SELECT0 handoff (ixr_recv). The area: a receive buffer's
-# region past its STOP word (step.IXR_OFF), [row][KSEL] LL words, row = the step's row (not the rank's); the tag
-# epoch32(tep, layer, 0) (the area is this exchange's alone, every word rewritten each selecting layer of a step).
-def ixr_push(c, r, pos, v):
-    """Pick pos of this rank's row r (rank-local) -> its LL word in every other rank's exchange area."""
-    for o in range_constexpr(D.TP):
-        if fx.const_expr(o != c["rank"]):
-            hx.put(c["ixr"][o] + i64((c["ixr_row0"] + r) * KSEL + pos) * 8, v, c["ixr_tag"])
+def _sel_put_real(c, fslot, real):
+    """The {real, tag} half (8 B, device scope) of a pick's irow slot (attention.SEL_SLOT bytes: {real, tag, pool row, tag}; each half is
+    self-tagged, a reader polls its 8-byte half for this layer's tag: attention._selr, which reads the pool row at +8). Stored as soon as
+    `real` is known: it is not kept live next to the pool row. isel (real rows) has no reader in the step: its copy is the slot's first word."""
+    c["stx"](c["irow"] + fslot * 4, real)   # (b32: the real-row word, as the old isel store; no reader, no tag)
 
 
-@ASTRewriter.transform
-def ixr_recv(c, t, b):
-    """Every CTA: its contiguous share of the other ranks' rows' LL words (rows 0..TR-1 outside this rank's
-    [row0, row0 + n)) polled until they carry the tag (wave-uniform, bounded), their payloads -> irow (c["ixr_irow"]: the
-    layer's full irow). n_other x KSEL words over the CTAs, at most THREADS a CTA."""
-    TR, row0, n = c["ixr_TR"], c.get("ixr_rrow0", c["ixr_row0"]), c.get("ixr_rn", c["ixr_n"])   # (DIAGNOSTIC xonly: the split's window)
-    E = (TR - n) * KSEL
-    if fx.const_expr(E > 0):
-        C = -(-E // D.CTAS)
-        assert C <= THREADS, (TR, n)
-        g = b * C + t
-        v = (t < C) & (g < E)   # (every lane stays active through the wave-uniform poll: the lanes past the share re-read a valid word)
-        gg = fx.min(g, I32(E - 1))
-        j = gg // KSEL
-        row = j + (j >= row0).select(I32(n), I32(0))
-        a = c["ixr_mine"] + i64(row * KSEL + gg % KSEL) * 8
-        tag = c["ixr_tag"]
-        sm = c["sm"]
-        lane = t % 32
-        wv = t // 32
-        hx.bar()   # (the CTA's own selection is done with O_MCH: its first WAVES words are this wait's)
-        p, tg = hx.peek(a)   # (one read of every word: the data read itself; normally every tag is in by now)
-        miss = v & (tg != tag)
-        bad = I32(1)
-        rn = I32(0)
-        while (bad != I32(0)) & (rn < I32(hx.poll_bound())):
-            # ONE poller a CTA (integrate-hangfix rule: a consumer CTA polls with one lane, the rest wait for the LDS
-            # broadcast): each wave posts its first missing word (or -1); thread 0 takes the CTA's first and polls that one
-            # word under s_sleep until its tag lands; a barrier; then the missing lanes re-read their words once
-            fm = I32(31) - wave_max(miss.select(I32(31) - lane, I32(-1)))
-            gfm = hx.lane_gather(gg, fx.min(fm, I32(31)))   # (every lane active: the gather outside the lane-0 branch)
-            if lane == 0:
-                hx.lstore(sm + O_MCH + wv * 4, (fm < I32(32)).select(gfm, I32(-1)))
-            hx.bar()
-            cm = I32(-1)
-            for w_ in range_constexpr(WAVES):
-                ww = hx.lload(sm + O_MCH + w_ * 4, I32)
-                cm = ((cm < I32(0)) & (ww >= I32(0))).select(ww, cm)
-            bad = (cm >= I32(0)).select(I32(1), I32(0))
-            if bad != I32(0):
-                if t == 0:
-                    jm = cm // KSEL
-                    am = c["ixr_mine"] + i64((jm + (jm >= row0).select(I32(n), I32(0))) * KSEL + cm % KSEL) * 8
-                    pm, tm = hx.peek(am)
-                    while (tm != tag) & (rn < I32(hx.poll_bound())):
-                        rn = rn + 1
-                        hx.s_sleep(2)
-                        pm, tm = hx.peek(am)
-                    hx.lstore(sm + O_MCH + 4 * WAVES, rn)
-                hx.bar()
-                rn = hx.lload(sm + O_MCH + 4 * WAVES, I32) + 1
-                pn, tn = hx.peek(a)
-                p = miss.select(pn, p)
-                tg = miss.select(tn, tg)
-                miss = v & (tg != tag)
-            hx.bar()   # (the next round's posts after every wave read this round's)
-        hx.poll_fail_w(bad != I32(0), hx.SITE_IXR, row)
-        if v:
-            c["stx"](c["ixr_irow"] + i64(row * KSEL + gg % KSEL) * 4, p)
+def _sel_put_prow(c, fslot, prow):
+    """The {pool row, tag} half of the slot (at +8)."""
+    hx.stx_dev(c["irow"] + fslot * 4 + fx.Int64(8), fx.Vector.from_elements([prow, c["seltag"]], I32))
+
+
+def _sel_put(c, fslot, real, prow):
+    _sel_put_real(c, fslot, real)
+    _sel_put_prow(c, fslot, prow)
 
 
 @ASTRewriter.transform
@@ -362,18 +304,12 @@ def _emit_any(c, mode, lev, final, tok, j, q, k, lstride, cur, pbase, pos, bits,
         real = col
         if mode == MODE_RX:   # the lift: compacted column -> its candidate block's real row
             blk = hx.gload(c["icand"] + i64(tok * NCAND + fx.min(cc // 8, I32(NCAND - 1))) * 4, I32)
-            if fx.const_expr(hx.WIDE_STEP):   # (cN 12-05 rxclamp) the row's bound: IP.key_row's clamp (wide steps; TR <= 8 keeps c1's code)
-                bdl = hx.gload(c["ibound"] + i64(tok) * 4, I32)
-                real = (col >= 0).select(IP.key_row(fx.max(blk, I32(0)) * 8 + cc % 8, bdl), I32(-1))
-            else:
-                real = (col >= 0).select(fx.max(blk, I32(0)) * 8 + cc % 8, I32(-1))
+            real = (col >= 0).select(fx.max(blk, I32(0)) * 8 + cc % 8, I32(-1))
+        _sel_put_real(c, fslot, real)   # (the {real, tag} half now: `real` is not live next to the pool row)
         rc = fx.max(real, I32(0))
         page = hx.gload(c["btab"] + (i64(q) * i64(c["bstride"]) + i64(rc // c["irpp"])) * 4, I32)
         prow = i64(page) * i64(c["cprow"]) + i64(c["imain"] + rc % c["irpp"])
-        c["stx"](c["isel"] + fslot, real)
-        c["stx"](c["irow"] + fslot, (real >= 0).select(fx.Int32(prow), I32(0)))
-        if fx.const_expr("ixr" in c):   # (idx-dedup rank split) the pick to the other ranks too
-            ixr_push(c, tok, pos, (real >= 0).select(fx.Int32(prow), I32(0)))
+        _sel_put_prow(c, fslot, (real >= 0).select(fx.Int32(prow), I32(0)))
     if final.select(I32(0), I32(1)) != I32(0):   # a final list goes to isel / irow / icand only
         lslot = (i64(tok) * i64(lstride) + i64(j * k + pos)) * 8
         c["stx"](cur + lslot, fx.Vector.from_elements([(ii >= 0).select(bits, I32(0)), col], I32))
@@ -420,8 +356,8 @@ def stage_select_any(c, lev, nlev, mode):
     if t < TR:   # row t's count, bound, batch slot, inputs: the task loop reads them from LDS (no dependent global loads)
         hx.lstore(ocnt + t * 4, myc)
         hx.lstore(orb + t * 4, bdt)
-        hx.lstore(orb + (RW + t) * 4, qt)
-        hx.lstore(orb + (2 * RW + t) * 4, nnt)
+        hx.lstore(orb + (64 + t) * 4, qt)
+        hx.lstore(orb + (128 + t) * 4, nnt)
     hx.bar()
     # the rows' inclusive task prefix (rows lane and lane + 32, TR <= 64) in every wave's lanes: no serial LDS walks
     ln = hx.fresh(t) % 32
@@ -433,11 +369,6 @@ def stage_select_any(c, lev, nlev, mode):
     tot0 = hx.lane_gather(inc0, I32(31))
     inc1 = wave_incl_scan(c1, ln) + tot0
     nt = hx.lane_gather(inc1, I32(31))
-    if fx.const_expr(TR > 64):   # (c16) rows 64..: a third lane group
-        c2 = hx.lload(ocnt + fx.min(ln + 64, I32(TR - 1)) * 4, I32)
-        c2 = (ln + 64 < TR).select(c2, I32(0))
-        inc2 = wave_incl_scan(c2, ln) + hx.lane_gather(inc1, I32(31))
-        nt = hx.lane_gather(inc2, I32(31))
     bb = b
     if fx.const_expr("rev" in c):   # (traced: the block tree beside the top-512 tree takes its tasks from the last CTA down)
         bb = c["rev"].select(I32(255) - b, b)
@@ -447,12 +378,8 @@ def stage_select_any(c, lev, nlev, mode):
         p1 = inc1 <= i
         tok = fx.min(_popc(_ballot(p0)) + _popc(_ballot(p1)), I32(TR - 1))
         j = i - wave_max(fx.max(p0.select(inc0, I32(0)), p1.select(inc1, I32(0))))
-        if fx.const_expr(TR > 64):
-            p2 = inc2 <= i
-            tok = fx.min(_popc(_ballot(p0)) + _popc(_ballot(p1)) + _popc(_ballot(p2)), I32(TR - 1))
-            j = i - wave_max(fx.max(fx.max(p0.select(inc0, I32(0)), p1.select(inc1, I32(0))), p2.select(inc2, I32(0))))
-        q = fx.max(hx.lload(orb + (RW + tok) * 4, I32), I32(0))
-        nn = hx.lload(orb + (2 * RW + tok) * 4, I32)
+        q = fx.max(hx.lload(orb + (64 + tok) * 4, I32), I32(0))
+        nn = hx.lload(orb + (128 + tok) * 4, I32)
         n = _list_inputs_rt(nn, lev, j, k, fan)
         final = (lev == nlev - 1) | (_lists_rt(nn, lev, fan) <= 1)
         lstride = _cdiv(vstride, I32(SEG)) * k
@@ -483,82 +410,15 @@ MC_G_SHORT = 8                    # CTAs a row otherwise
 MC_G_MIN_N = 4096                 # (CTAs G r .. G r + G - 1 take row r; the rest skip to the stage's handoff)
 MC_G_LONG_N = 16384               # FULL rows: past this many keys, every CTA in a row group (mc_g_long)
 MC_HIST = 4 * MC_ROWS * 256 * 4   # bytes a layer: [4 rounds][rows][256] i32
-def _l128(n):
-    return -(-n // 128) * 128
-
-
-def ctr_ret_off(rows):
-    """(atomsplit) the counter block's layout for `rows` row slots: [rows][8] i32 (words 2..7: the group counts polled by
-    wait_count; words 0 / 1 unused) and [rows] select_mc's tie-count group counts (polled) -- padded to a 128 B line -- then the
-    VALUE-RETURNING atomics' words [rows][2] (pos / wtot, tie) on their own 128 B lines: a returning RMW must not share a cache
-    line with a polled word (v3.17: a returning atomic starved behind the polls on its line, cN_poll_site_registry_design)."""
-    return _l128(rows * 8 * 4 + rows * 4) + 128   # (+ one line: the counter block's base need not be 128 B aligned (mchist + MCBASE), so the
-                                                  # last polled word and the first returning word are a full line apart whatever the base)
-
-
-def mc_ctr_bytes(rows):
-    """Bytes of a layer's counter block (ctr_ret_off + the returning words, padded to a line): the layer stride stays 128 B aligned."""
-    return ctr_ret_off(rows) + _l128(rows * 8)
-
-
-MC_CTR = mc_ctr_bytes(MC_ROWS)   # bytes a layer: the counter block (ctr_ret_off)
-CTR_RET = ctr_ret_off(MC_ROWS)
+MC_CTR = MC_ROWS * 8 * 4 + MC_ROWS * 4   # bytes a layer: [rows] (above, ties, round 0..3 group counts, select_mf / ma counts) i32, then [rows] select_mc's tie-count group counts
 MC_LAYER = MC_HIST + MC_CTR
-
-
-def ctr_ret(ctr, r, w):
-    """The value-returning atomic word w (0: pos / wtot, 1: tie) of row r: past the polled counters, on their own lines."""
-    return ctr + i64(r * 8 + (CTR_RET + 4 * w))
-
-
-def mc_g(TR):
-    """CTAs a row for the grouped multi-CTA selection once the step's longest row has > MC_G_MIN_N keys: MC_G (32) while
-    TR * MC_G fits the grid (TR <= 8), else halved until it does (TR = 12: 16, TR = 24: 8) -- every row needs its own CTA group."""
-    g = MC_G
-    while TR * g > D.CTAS:
-        g //= 2
-    return max(g, 1)
-
-
-def mc_g_short(TR):
-    """(cN 12-06 gshort) CTAs a row while the step's longest row has <= MC_G_MIN_N keys: MC_G_SHORT (8) while TR * MC_G_SHORT fits the grid (TR <= 32),
-    else fewer -- every row needs its own CTA group (TR 36: 7, TR 42: 6); with 8 the rows >= CTAS // 8 had no CTA and kept their old picks."""
-    return max(1, min(MC_G_SHORT, D.CTAS // TR))
 
 
 def mc_g_long(TR):
     """CTAs a FULL row once the step's longest row has > MC_G_LONG_N keys: as many as the grid holds for TR rows (TR = 6:
     42, 252 CTAs) -- a radix round's keys a CTA scale with the row (layers 2 / 8 / 14, ratio 2: 133K 66K, 400K 200K keys a
     row), its group count does not."""
-    return max(mc_g(TR), D.CTAS // TR)
-
-
-def mc_rows(TR):
-    """Row slots of the selection's histogram / counter buffers for a TR-row build: 8, or the next multiple of 8 past TR."""
-    return 8 * max(1, -(-TR // 8))
-
-
-def configure(TR):
-    """(c2) Re-derive the row-slot constants for a TR-row build (the c1 values at TR <= 8). Called at the start of a build, before
-    anything is traced: the selection code reads these module constants as it is traced."""
-    global MC_ROWS, MC_HIST, MC_CTR, CTR_RET, MC_LAYER, OC_BYTES, MA_LAYER, MF_LAYER, MF_KEEP, MF_KLIST, MA_KEEP, O_MAP, O_MFR
-    MC_ROWS = mc_rows(TR)
-    MC_HIST = 4 * MC_ROWS * 256 * 4
-    MC_CTR = mc_ctr_bytes(MC_ROWS)   # (atomsplit; was MC_ROWS * 8 * 4: select_mc's tie-count group counts at MC_ROWS * 32 + r * 4 then lay in the NEXT slot's round-0 bins)
-    CTR_RET = ctr_ret_off(MC_ROWS)
-    MC_LAYER = MC_HIST + MC_CTR
-    OC_BYTES = MC_ROWS * OC_ROW + MC_ROWS * 4
-    MA_LAYER = MC_ROWS * 256 * 4
-    MF_LAYER = MC_ROWS * 256 * 4
-    MF_KLIST = anc_bytes(MC_ROWS)
-    MA_KEEP = anc_bytes(MC_ROWS)
-    MF_KEEP = MF_KLIST + MC_ROWS * MF_CAP * 8
-    # O_MAP (select_ma_prep's values, kept through the scorer) lies past the scorer's LDS of this width: O_Q 512, O_W, SCORE_LDS, O_SCNT, O_SRB, O_PF = SCORE_LDS + 16 RW, + SCORE_RB (4) * SUB * 256 * 8 -- the scorer's key-row
-    # slots (SUB 3 at TR 33..42, 4 from TR 43: up to 68096 B) reached the fixed O_MAL + 4096 = 58800 and overwrote the lifts' n / lo and (real, pool row) words: garbage isel / irow from select_ma
-    pf_end = 512 + 8 * D.INDEX_HEADS * D.INDEX_DIM + 8 * D.INDEX_HEADS * 4 + 16 * RW + 4 * IP.score_sub(TR, D.CTAS) * 256 * 8
-    O_MAP = max(O_MAL + 4096, (pf_end + 63) // 64 * 64)
-    O_MFR = (O_MAP + 63) // 64 * 64
-    assert O_MAP + 4112 <= 200000, O_MAP
+    return max(MC_G, D.CTAS // TR)
 
 
 O_MC = LDS_BYTES2                 # LDS: (prefix, mask, need, n) i32, then the CTA's 256-bin histogram
@@ -676,7 +536,7 @@ def select_mc(c, hb, ctr, isrx, G, anc=None, x0=None, oc=None):   # oc: the per-
             else:
                 key = order_key(hx.gload(rowp + i64(i) * 4, I32)) & st4[1]
                 if ult(st4[0], key):
-                    pos = hx.atomic_add(ctr_ret(ctr, r, 0), 1)
+                    pos = hx.atomic_add(ctr + i64(r * 32), 1)
                 tcnt = tcnt + (key == st4[0]).select(I32(1), I32(0))
             if pos >= 0:
                 _emit_any(c, mode, I32(0), I32(1) > I32(0), r, I32(0), q, k, I32(0), c["lvl"], c["lvl"], pos, I32(0), i)
@@ -795,9 +655,9 @@ def select_ord(c, hb, ctr, oc, r, g, G, n, k, vals, vstride, mode, q, ordered=Tr
             if big:
                 key = order_key(hx.gload(rowp + i64(i) * 4, I32)) & st4[1]
                 if ult(st4[0], key):
-                    pos = hx.atomic_add(ctr_ret(ctr, r, 0), 1)
+                    pos = hx.atomic_add(ctr + i64(r * 32), 1)
                 if key == st4[0]:
-                    tie = hx.atomic_add(ctr_ret(ctr, r, 1), 1)
+                    tie = hx.atomic_add(ctr + i64(r * 32 + 4), 1)
                     pos = (tie < need).select(I32(k) - need + tie, I32(-1))
             else:
                 pos = i
@@ -900,16 +760,7 @@ MF_LAYER = MC_ROWS * 256 * 4             # zeroed a step: the anchored histogram
 MF_CAP = 256                             # keys the 512-th's bin may hold (ranked by its group's CTA 0); more -> select_mc
 MF_P1_U = 8                              # select_mf's first pass: keys a thread in flight (bin 0 by wave ballots)
 MF_KANC = 0                              # kept across steps (step.MF_KB, MF_KEEP bytes a FULL layer): the rows' anchors
-MF_KLIST = 64                            # then the 512-th's bin's (score, column) [MC_ROWS][MF_CAP] int2 (configure() raises it past 64 B when MC_ROWS > 16: the anchors [MC_ROWS] f32 come first)
-
-
-def anc_bytes(rows):
-    """Bytes of a kept slot's anchor array [rows] f32: 64 B at least (the c1 layout), a multiple of 64. A fixed 64 B held 16 rows: the anchors of rows 16.. (TR >= 17) were written past it --
-    in select_mf's slot onto the (score, column) list that follows (row 16 / 17 = entry 0's score / column ...), so the group's CTA 0 ranked list entries whose column word was an f32 anchor: a garbage
-    real row -> block-table column / pool row -> a page fault; in select_ma's slot onto the next slot's rows."""
-    return max(64, -(-rows * 4 // 64) * 64)
-
-
+MF_KLIST = 64                            # then the 512-th's bin's (score, column) [MC_ROWS][MF_CAP] int2
 MF_KEEP = MF_KLIST + MC_ROWS * MF_CAP * 8
 
 
@@ -927,21 +778,13 @@ def _ma_lift(c, r, q, col):
     """A REINDEX pick's compacted column -> (real row, pool row) (_emit_any's MODE_RX lift)."""
     cc = fx.max(col, I32(0))
     blk = hx.gload(c["icand"] + i64(r * NCAND + fx.min(cc // 8, I32(NCAND - 1))) * 4, I32)
-    if fx.const_expr(hx.WIDE_STEP):   # (cN 12-05 rxclamp) the row's bound: IP.key_row's clamp (wide steps; TR <= 8 keeps c1's code)
-        bdl = hx.gload(c["ibound"] + i64(r) * 4, I32)
-        real = IP.key_row(fx.max(blk, I32(0)) * 8 + cc % 8, bdl)
-    else:
-        real = fx.max(blk, I32(0)) * 8 + cc % 8
+    real = fx.max(blk, I32(0)) * 8 + cc % 8
     page = hx.gload(c["btab"] + (i64(q) * i64(c["bstride"]) + i64(real // c["irpp"])) * 4, I32)
     return real, fx.Int32(i64(page) * i64(c["cprow"]) + i64(c["imain"] + real % c["irpp"]))
 
 
 def _ma_put(c, r, pos, real, prow):
-    fslot = i64(r * KSEL + pos) * 4
-    c["stx"](c["isel"] + fslot, real)
-    c["stx"](c["irow"] + fslot, prow)
-    if fx.const_expr("ixr" in c):   # (idx-dedup rank split) the pick to the other ranks too
-        ixr_push(c, r, pos, prow)
+    _sel_put(c, i64(r * KSEL + pos) * 4, real, prow)
 
 
 @ASTRewriter.transform
@@ -1063,7 +906,7 @@ def select_ma(c, hb, ctr, G, ma, kp, mal):
                 wtot = wtot + pr[0]
                 mtot = mtot + pr[1]
             if t == 0:   # winners | j-bin keys << 16 (<= 512 winners: no carry), one device atomic; the next anchor
-                hx.lstore(sm + O_MAL + 64, hx.atomic_add(ctr_ret(ctr, r, 0), wtot | (mtot << 16)))
+                hx.lstore(sm + O_MAL + 64, hx.atomic_add(ctr + i64(r * 32), wtot | (mtot << 16)))
                 if g == 0:
                     hx.gstore(kp + i64(MA_KANC) + i64(r) * 4, lo + (j.to(F32) - F32(0.5)) / inv)
             hx.bar()
@@ -1079,12 +922,6 @@ def select_ma(c, hb, ctr, G, ma, kp, mal):
             # (mfa) the j-bin keys (score, compacted column) -> the row's list (dense slots m0 / m1); the group's CTA 0 ranks them
             # (score desc, column asc: rank_desc) and puts the first `need` at k - need + rank (the exact top-512)
             lst = mal + i64(r * 256) * 8
-            if fx.const_expr(hx.DIAG):   # (tr54-fault follow-up, DIAG builds only) the dense slots come from LDS ranks: never store past the row's 256 slots
-                oa = ma_ & ((m0 < I32(0)) | (m0 >= I32(256)))
-                ob_ = mb_ & ((m1 < I32(0)) | (m1 >= I32(256)))
-                hx.poll_fail(oa | ob_, hx.SITE_TOPK_SLOT, oa.select(m0, m1))
-                ma_ = ma_ & (oa == (I32(0) != I32(0)))
-                mb_ = mb_ & (ob_ == (I32(0) != I32(0)))
             if ma_:
                 hx.gstore(lst + i64(m0) * 8, fx.Vector.from_elements([xa, ia], I32))
             if mb_:
@@ -1138,22 +975,8 @@ def _mfk_use(p):
     hx.llvm.inline_asm(None, [hx._v(fx.Int64(p))], "", "v", has_side_effects=True)
 
 
-def _mf_mas(mas):
-    """(plain python) select_mf's anchor window half width: MA_S, or the build's (idx-dedup mfwin)."""
-    if mas is None:
-        return MA_S
-    return mas
-
-
-def _mf_mode(rx):
-    """(plain python) select_mf's emit mode: MODE_RX for a REINDEX row (mfrx), else MODE_SEL."""
-    if rx:
-        return MODE_RX
-    return MODE_SEL
-
-
 @ASTRewriter.transform
-def select_mf(c, ctr, G, mf, kp, rx=False, lst0=None, p2u=1, mas=None):
+def select_mf(c, ctr, G, mf, kp):
     """A FULL layer's rows (c1): select_mc's row groups (G CTAs a row, CTA g: keys [g CH, (g + 1) CH)), the first radix
     round replaced by 254 linear bins over [a - MA_S, a + MA_S), a = the row's previous 512-th (kp, kept across steps;
     bin 0 / 255 take the keys below / above): one group count finds the 512-th's bin j; the keys above it take their
@@ -1161,10 +984,7 @@ def select_mf(c, ctr, G, mf, kp, rx=False, lst0=None, p2u=1, mas=None):
     go to the row's list (kp + MF_KLIST), counted (ctr[r][7]); the group's CTA 0 ranks them (score desc, column asc),
     writes the first `need` and the 512-th (the next anchor). The exact top-512, ties to the lower column (as select_mc, which places its ties by CTA / column order). Returns
     1 when its picks are written, 0 (uniform in a group) when select_mc must run: j = 0 / 255 or > MF_CAP keys in bin j
-    (TDUMPF 133K / 400K, layers 2 / 8 / 14: 0 of 12096 rows). mf: the layer's zeroed histograms [MC_ROWS][256].
-    (idx-dedup mfrx, rx True: compile time) a REINDEX layer's rows past select_ma's 2 keys a thread: n = rx_context, the picks
-    lifted at the emit (MODE_RX, as select_mc's), kp the layer's select_ma anchors, mf its select_ma histograms, the bin's
-    list at lst0 (select_ma's transient lists [MC_ROWS][256] int2)."""
+    (TDUMPF 133K / 400K, layers 2 / 8 / 14: 0 of 12096 rows). mf: the layer's zeroed histograms [MC_ROWS][256]."""
     t, b, sm, TR = c["t"], c["b"], c["sm"], c["TR"]
     lane = t % 32
     wave = t // 32
@@ -1175,10 +995,7 @@ def select_mf(c, ctr, G, mf, kp, rx=False, lst0=None, p2u=1, mas=None):
     if b < TR * G:
         if t == 0:
             bd0 = hx.gload(c["ibound"] + i64(r) * 4, I32)
-            nr0 = fx.max(bd0, I32(0))
-            if fx.const_expr(rx):   # (mfrx) the compacted columns
-                nr0 = fx.max(rx_context(c, r, bd0), I32(0))
-            hx.lstore(sm + O_MC, fx.Vector.from_elements([I32(0), I32(0), k, nr0], I32))
+            hx.lstore(sm + O_MC, fx.Vector.from_elements([I32(0), I32(0), k, fx.max(bd0, I32(0))], I32))
             hx.lstore(sm + O_MAL + 72, fx.Vector.from_elements([I32(0), I32(0)], I32))
         hx.lstore(sm + O_MCH + t * 4, I32(0))
         hx.bar()
@@ -1187,9 +1004,8 @@ def select_mf(c, ctr, G, mf, kp, rx=False, lst0=None, p2u=1, mas=None):
         i0 = g * CH
         i1 = fx.min(i0 + CH, n)
         rowp = c["ilog"] + i64(r) * i64(c["ilw"]) * 4
-        MAS_ = _mf_mas(mas)   # (idx-dedup mfwin: the anchor window's half width, compile time)
-        lo = hx.gload(kp + i64(MF_KANC) + i64(r) * 4, F32) - F32(MAS_)
-        inv = F32(254.0 / (2.0 * MAS_))
+        lo = hx.gload(kp + i64(MF_KANC) + i64(r) * 4, F32) - F32(MA_S)
+        inv = F32(254.0 / (2.0 * MA_S))
         if n > k:
             # pass 1: this CTA's keys -> its LDS bins. Bin 0 (the keys below the anchor's window: nearly the whole row) is
             # counted by a wave ballot, one LDS add a wave a key slot; the other bins one LDS add a key as before; MF_P1_U
@@ -1246,58 +1062,28 @@ def select_mf(c, ctr, G, mf, kp, rx=False, lst0=None, p2u=1, mas=None):
                 # (S2 hbase) no base atomic: the positions from the histogram atomics' returns
                 q = fx.max(hx.gload(c["ibat"] + i64(r) * 4, I32), I32(0))
                 lst = kp + i64(MF_KLIST) + i64(r * MF_CAP) * 8
-                if fx.const_expr(rx):   # (mfrx) select_ma's transient list area
-                    lst = lst0 + i64(r * MF_CAP) * 8
                 # pass 2: the winners' positions, the j-bin keys -> the row's list; the next round's key loaded before this
                 # round's ballots / LDS atomics / stores (one load round trip a round was its chain; the same keys, the same
                 # per-round work)
-                if fx.const_expr(p2u > 1):   # (idx-dedup mfp2) p2u keys a thread in flight a round (a wide build's long rows: CH / 256 rounds,
-                    # one load round trip each, was the CTA's chain -- TR96: 2 CTAs a 32K row, 64 rounds); the same keys, positions, list
-                    for base in range(i0, i1, 256 * p2u):
-                        xs = [hx.gload(rowp + i64(fx.min(base + t + 256 * u, i1 - 1)) * 4, I32) for u in range(p2u)]
-                        for u in range_constexpr(p2u):
-                            i = base + t + 256 * u
-                            ok = i < i1
-                            x = xs[u]
-                            bn = _ma_bin(x, lo, inv)
-                            isw = ok & (bn > j)
-                            ism = ok & (bn == j)
-                            pos = I32(0)
-                            if isw | ism:
-                                pos = hx.lload(sm + O_HBO + bn * 4, I32) + hx.latomic_add_i32_rtn(sm + O_MCH + bn * 4, I32(1))
-                            if isw:
-                                _emit_any(c, I32(_mf_mode(rx)), I32(0), I32(1) > I32(0), r, I32(0), q, k, I32(0), c["lvl"], c["lvl"],
-                                          hx.lload(sm + O_HBA + bn * 4, I32) + pos, I32(0), i)
-                            if fx.const_expr(hx.DIAG):   # (tr54-fault follow-up, DIAG builds only) pos = an LDS base + an LDS rank: never store past MF_CAP
-                                om = ism & ((pos < I32(0)) | (pos >= I32(MF_CAP)))
-                                hx.poll_fail(om, hx.SITE_TOPK_SLOT, pos)
-                                ism = ism & (om == (I32(0) != I32(0)))
-                            if ism:
-                                hx.gstore(lst + i64(pos) * 8, fx.Vector.from_elements([x, i], I32))
-                else:
-                    xn = hx.gload(rowp + i64(fx.min(i0 + t, i1 - 1)) * 4, I32)
-                    for base in range(i0, i1, 256):
-                        i = base + t
-                        ok = i < i1
-                        x = xn
-                        adn = rowp + i64(fx.min(i + 256, i1 - 1)) * 4   # (mfkeep)
-                        xn = hx.gload(adn, I32)
-                        bn = _ma_bin(x, lo, inv)
-                        _mfk_use(adn)   # (mfkeep3) a read-only use of the address past the bin math (no write: no xcnt)
-                        isw = ok & (bn > j)
-                        ism = ok & (bn == j)
-                        pos = I32(0)
-                        if isw | ism:   # (hbase26) this CTA's offset in the bin + its LDS rank there
-                            pos = hx.lload(sm + O_HBO + bn * 4, I32) + hx.latomic_add_i32_rtn(sm + O_MCH + bn * 4, I32(1))
-                        if isw:
-                            _emit_any(c, I32(_mf_mode(rx)), I32(0), I32(1) > I32(0), r, I32(0), q, k, I32(0), c["lvl"], c["lvl"],
-                                      hx.lload(sm + O_HBA + bn * 4, I32) + pos, I32(0), i)
-                        if fx.const_expr(hx.DIAG):   # (tr54-fault follow-up, DIAG builds only) pos = an LDS base + an LDS rank: never store past MF_CAP
-                            om = ism & ((pos < I32(0)) | (pos >= I32(MF_CAP)))
-                            hx.poll_fail(om, hx.SITE_TOPK_SLOT, pos)
-                            ism = ism & (om == (I32(0) != I32(0)))
-                        if ism:   # (mfx) bin j's keys -> the row's list (dense slots: the LDS ranks); ranked by the group's CTA 0 below
-                            hx.gstore(lst + i64(pos) * 8, fx.Vector.from_elements([x, i], I32))
+                xn = hx.gload(rowp + i64(fx.min(i0 + t, i1 - 1)) * 4, I32)
+                for base in range(i0, i1, 256):
+                    i = base + t
+                    ok = i < i1
+                    x = xn
+                    adn = rowp + i64(fx.min(i + 256, i1 - 1)) * 4   # (mfkeep)
+                    xn = hx.gload(adn, I32)
+                    bn = _ma_bin(x, lo, inv)
+                    _mfk_use(adn)   # (mfkeep3) a read-only use of the address past the bin math (no write: no xcnt)
+                    isw = ok & (bn > j)
+                    ism = ok & (bn == j)
+                    pos = I32(0)
+                    if isw | ism:   # (hbase26) this CTA's offset in the bin + its LDS rank there
+                        pos = hx.lload(sm + O_HBO + bn * 4, I32) + hx.latomic_add_i32_rtn(sm + O_MCH + bn * 4, I32(1))
+                    if isw:
+                        _emit_any(c, I32(MODE_SEL), I32(0), I32(1) > I32(0), r, I32(0), q, k, I32(0), c["lvl"], c["lvl"],
+                                  hx.lload(sm + O_HBA + bn * 4, I32) + pos, I32(0), i)
+                    if ism:   # (mfx) bin j's keys -> the row's list (dense slots: the LDS ranks); ranked by the group's CTA 0 below
+                        hx.gstore(lst + i64(pos) * 8, fx.Vector.from_elements([x, i], I32))
                 hx.wait_storecnt0()
                 hx.bar()
                 if t == 0:
@@ -1314,7 +1100,7 @@ def select_mf(c, ctr, G, mf, kp, rx=False, lst0=None, p2u=1, mas=None):
                     beats = rank_desc(sm, O_MFR, t, nb, order_key(ex), ec)
                     if t < nb:
                         if beats < need:
-                            _emit_any(c, I32(_mf_mode(rx)), I32(0), I32(1) > I32(0), r, I32(0), q, k, I32(0), c["lvl"],
+                            _emit_any(c, I32(MODE_SEL), I32(0), I32(1) > I32(0), r, I32(0), q, k, I32(0), c["lvl"],
                                       c["lvl"], k - need + beats, I32(0), ec)
         hx.bar()   # (select_mc rewrites O_MC when this returns 0)
     return done
