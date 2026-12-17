@@ -77,6 +77,9 @@ RECV_HALF = RECV_HALF_FOR()   # bytes a parity half of a receive buffer (TP regi
 STOP_OFF = 2 * RECV_HALF   # a receive buffer's STOP word, past the two halves (never zeroed a step; runner: stop_off(rows))
 IXR_OFF = STOP_OFF + hx.WMAP_OFF + hx.WMAP_BYTES   # (idx-dedup rank split) the selections' exchange area [rows][512] LL words, past the STOP area, pfdefer's first-failure records and the waitmap (runner IXR_BYTES)
 assert IXR_OFF >= STOP_OFF + hx.WMAP_OFF + hx.WMAP_BYTES and hx.WMAP_OFF >= hx.FFS_OFF + 16 * CTAS, (IXR_OFF, STOP_OFF)   # (idx-dedup) past the first-failure records and the waitmap
+IXR_BYTES = (SERVE_MAX_ROWS + 24) * 512 * 8   # the selections' exchange area (runner.IXR_BYTES)
+LITE_OFF = IXR_OFF + IXR_BYTES   # (rot, kt-lite) a rotating build's target launch: each CTA's start stamp, [CTA 256] x 4 B by hardware index, past every area a peer writes
+LITE_BYTES = 4 * CTAS
 MFWIN_S = 4.0    # (idx-dedup mfwin) select_mf's anchor window half width when the gate (YF_MFWIN_MIN) is on (MA_S 2.0 otherwise)
 MFP2_U = 4       # (idx-dedup mfp2) select_mf's second pass: keys a thread in flight a round when the gate (YF_MFP2_MIN) is on
 
@@ -202,7 +205,7 @@ def tp_epoch_begin(recv, fp, rank, zero=None):
     half = i64(ep & 1) * RECV_HALF
     other = recv[rank] + i64((ep + 1) & 1) * RECV_HALF
     t = hx.opaque_v(fx.thread_idx.x)
-    b = hx.opaque_s(fx.block_idx.x)
+    b = hx.opaque_s(hx.rot_bid())
     zv = fx.Vector.from_elements([fx.Int32(0)] * 4, fx.Int32)
     n16 = RECV_HALF_FOR() // 16
     if zero is None:   # (S3 epz, S1 939c) every handoff tag carries the epoch: each half cleared every 2^20 epochs only
@@ -218,7 +221,7 @@ def tp_epoch_begin(recv, fp, rank, zero=None):
 def tp_epoch_end(fp, ep, fin=None):
     """The next step's epoch (CTA 0 thread 0, after the last handoff: every CTA read this step's at its start)."""
     t = hx.opaque_v(fx.thread_idx.x)
-    b = hx.opaque_s(fx.block_idx.x)
+    b = hx.opaque_s(hx.rot_bid())
     if fin is None:
         fin = fx.Int32(1) != fx.Int32(0)
     if (b == 0) & (t == 0) & fin:
@@ -679,20 +682,27 @@ def lds_audit(TR, TRD, ndr, dg, dnl, mx0w=(), x8g_min=15, y2hi=False):
 
 
 def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sources="", moe_ids="ids", split=False,
-          index_fp4=False, kv_fp4=False, cn_const=None, awsplit=None, postpf_max=None, lazy_min=None, dnu_min=None, dnud_min=None, sgdrf_max=None, stripe_min=None, mx0w=None, cb_lds=None, kv_rec=False):
+          index_fp4=False, kv_fp4=False, cn_const=None, awsplit=None, postpf_max=None, lazy_min=None, dnu_min=None, dnud_min=None, sgdrf_max=None, stripe_min=None, mx0w=None, cb_lds=None, kv_rec=False,
+          rotate=False):
     """The step kernel for TR target rows (TR // 6 requests) and trd draft rows (5 a request); NL target layers (NL < 40
     and ndr 0: a bring-up / shadow build of the first layers only). part: "all" (one launch), or the step as two launches
     on one stream: "target" (entry, target layers, head, sampling, verification) then "draft" (draft context, metadata,
     draft layers, draft head, Markov) -- the host reads the verdict after the first while the second runs.
     sources: the kernel sources' digest (the runner's atom.mono.plan.build_key.source_digest of this directory). Every
     parameter is in `keyed`, which the kernel and the launcher reference: all of them reach FlyDSL's JIT cache key (an edit to a helper
-    the cache walk does not reach still rebuilds)."""
+    the cache walk does not reach still rebuilds).
+    rotate: the launch's `rot` argument shifts the role index by whole clusters (`device.rot_bid`) and the target launch stamps each
+    CTA's start at LITE_OFF (the runner's rotation vote); without it `rot` is unread and the code is the hardware index's."""
     assert part in ("all", "target", "draft")
     configure_mc(TR)   # (c2) the selection scratch's row slots for this build
     assert ES.look_ok(TR), TR   # (englook) the entry's Engram row pushes fit the receive half (every served width)
     kv_rec = {False: False, True: "fp8", "fp8": "fp8", "fp4": "fp4"}[kv_rec]   # vLLM's caches: fp8_ds_mla, or nvfp4_ds_mla
     assert not (kv_rec and kv_fp4), "kv_rec and kv_fp4 are two KV formats"
     keyed = (("TR", TR), ("rank", rank), ("NL", NL), ("ndr", ndr), ("trd", trd), ("part", part), ("sources", sources), ("moe_ids", moe_ids), ("split", split), ("index_fp4", index_fp4), ("kv_fp4", kv_fp4), ("kv_rec", kv_rec))
+    rotate = bool(rotate)
+    if rotate:
+        assert CTAS == 16 * CL == 256, "rot_bid: 16 clusters of 16 CTAs"
+        keyed = keyed + (("rotate", True),)
     # (cN width plan P2) every width-dependent build value from the plan (plan/width_plan.py, the reviewed table plan/WIDTH_PLAN.md):
     # DEFAULT -> the env's explicit A/B overrides (WP.over_from_env: the plan's only environment read) -> this call's explicit
     # arguments -> the rules -> SCHEDULE. The keyed entries are the plan's key(): the pre-P2 tuple entry for entry (plan/check.py
@@ -725,9 +735,10 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
 
     @flyc.kernel(known_block_size=[BLOCK, 1, 1])
     def body(recv0: Int64, recv1: Int64, recv2: Int64, recv3: Int64, cnt: Int64, scale: fx.Float32, fp: Int64,
-             tp: Int64, lo: fx.Int32, hi: fx.Int32):
+             tp: Int64, lo: fx.Int32, hi: fx.Int32, rot: fx.Int32):
         # (16-wave CTA) waves 0..7 run the step as the 8-wave CTA did; the helpers 8..15 join only the layers' routed
         # down (target_layer). Every CTA barrier traced here is the main waves' named barrier (hx.bar, hx.NB16).
+        hx.ROT[0] = fx.Int32(rot) if rotate else None   # (rot) every role index below: hx.rot_bid
         configure_mc(TR)   # (the body is traced inside launch: the same re-derivation, kept here too for any other trace path)
         assert_trace_state(TR)   # (the tripwire: nothing may change those globals between the launch's re-derivation and the body)
         assert cn_const == dict(keyed).get("cn_const", ()), "cn_const: the build parameter is not the keyed one"   # (cN cnconst tripwire: read from the closure / key, never a module global)
@@ -739,6 +750,8 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
         stops = [(lambda o_=o_: atab(fp, f"recv{o_}")() + i64(STOP_OFF)) for o_ in range(D.TP)]   # (re-read in the slow path only)
         wv = hx.nb_enter(HWOFF, stopa=stops[rank] if hx.sgb(hx.SGB_COLD) else None)   # (sgpr-budget SGB_COLD: the STOP address stash before nb_enter's barrier)
         recv = [recv0, recv1, recv2, recv3] + [atab(fp, f"recv{o}")() for o in range(4, D.TP)]   # (past 4 ranks: from the table, not kernel arguments)
+        if fx.const_expr(rotate and part != "draft"):   # (rot, kt-lite) this CTA's start stamp, by hardware CTA index (not the rotated role)
+            hx.lite_put(recv[rank] + i64(LITE_OFF) + i64(hx.opaque_s(fx.block_idx.x)) * 4)
         recv, tep = tp_epoch_begin(recv, fp, rank, (lo == fx.Int32(0)) if split else None)
         gen_ = (lambda: hx.opaque_s(tep) | fx.Int32(-2147483648)) if hx.sgb(hx.SGB_COLD) else tep | fx.Int32(-2147483648)   # (sgpr-budget SGB_COLD) formed in each cold block
         hx.fail_ctx(stops[rank], stops, gen_, rank, stopcold=plan.stopcold, hangsite=plan.hangsite, barstamp=plan.barstamp, waitmap=plan.waitmap)
@@ -757,7 +770,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
                     # y = 0, post = 0, comb = I: stage_block_state with W = 1), then layer 0's attention front (its a*: layer-table
                     # row TENTRY_ROW): x8 / xs / the attention gates, R kept in LDS (layer 0's FFN front: first = 0)
                     t = hx.opaque_v(fx.thread_idx.x)
-                    b = hx.opaque_s(fx.block_idx.x)
+                    b = hx.opaque_s(hx.rot_bid())
                     sm = hx.lds_base()
                     TCNT = cnt + i64((NL + NDR) * LCB)
                     if (b == 0) & (t == 0):   # the target launch's start stamp (sample.COM_T0: the product's preparation launch writes it; vLLM's host fills the step's inputs)
@@ -808,7 +821,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
             if fx.const_expr(DRS):
                 if wv < 8:   # (the helpers: the layers' routed downs only)
                     t = hx.opaque_v(fx.thread_idx.x)
-                    b = hx.opaque_s(fx.block_idx.x)
+                    b = hx.opaque_s(hx.rot_bid())
                     sm = hx.lds_base()
                     TCNT = cnt + i64((NL + NDR) * LCB)
                     # the draft loop's code -> L2 (its first pass fetched it from HBM: draft layer 0 ran ~12 us slower)
@@ -863,7 +876,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
         if fx.const_expr(part == "target"):   # the step's first launch ends with the head, sampling and verification
             if wv < 8:
                 t = hx.opaque_v(fx.thread_idx.x)
-                b = hx.opaque_s(fx.block_idx.x)
+                b = hx.opaque_s(hx.rot_bid())
                 sm = hx.lds_base()
                 rv_t = [atab(fpo(), f"recv{o}")() + i64(tep & 1) * RECV_HALF for o in range(D.TP)] if hx.sgb(hx.SGB_ONCE) else recv   # (sgpr-budget SGB_ONCE: re-loaded, not held from the entry)
                 ST.target(tp, t, b, sm, cnt + i64((NL + NDR) * LCB), rv_t, rank, head_d=4,
@@ -874,12 +887,12 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
         if fx.const_expr(NDR > 0 and part != "target"):
             if wv < 8:
                 t = hx.opaque_v(fx.thread_idx.x)
-                b = hx.opaque_s(fx.block_idx.x)
+                b = hx.opaque_s(hx.rot_bid())
                 sm = hx.lds_base()
                 rv_d = [atab(fpo(), f"recv{o}")() + i64(tep & 1) * RECV_HALF for o in range(D.TP)] if hx.sgb(hx.SGB_ONCE) else recv   # (sgpr-budget SGB_ONCE)
                 ST.draft(tp, t, b, sm, cnt + i64((NL + NDR) * LCB), rv_d, rank, head_d=4, tep=tep, TRD=TRD)   # (S3 epz)
         tp_epoch_end(fpo(), tep, (hi == fx.Int32(NL)) if split else None)
-        hx.code_end(hx.opaque_v(fx.thread_idx.x), hx.opaque_s(fx.block_idx.x),
+        hx.code_end(hx.opaque_v(fx.thread_idx.x), hx.opaque_s(hx.rot_bid()),
                     fptr(fpo(), "cyc") + i64(CODE_END_OFF + (8 if part == "draft" else 0)))
         if fx.const_expr(hx.PFDEFER):   # (band-narrow pfdefer) a failure parked in LDS past the last layer (head / sampling / draft tail)
             if hx.wave_s() == 0:
@@ -888,6 +901,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
         hx.tmo_ctx()
         hx.NB16 = False
         hx.SGB = 0
+        hx.ROT[0] = None
         _ = keyed
 
     # the launch's dynamic LDS bytes (what ``config.admission_refusal`` asks the runtime to fit CTAs with)
@@ -895,13 +909,14 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
 
     @flyc.jit
     def launch(recv0: Int64, recv1: Int64, recv2: Int64, recv3: Int64, cnt: Int64, scale: fx.Float32, fp: Int64,
-               tp: Int64, lo: fx.Int32, hi: fx.Int32, stream: fx.Stream = fx.Stream(None)):
+               tp: Int64, lo: fx.Int32, hi: fx.Int32, rot: fx.Int32, stream: fx.Stream = fx.Stream(None)):
         """recv0..3: the first 4 ranks' receive buffers (the others': the pointer table, ATAB recv4..); cnt: the step's zeroed handoff counters; scale: the
-        attention softmax scale; fp: the pointer table (FPTRS, ATAB, layer rows); tp: the step tail's table."""
+        attention softmax scale; fp: the pointer table (FPTRS, ATAB, layer rows); tp: the step tail's table; rot: the cluster
+        rotation 0..3 (a rotating build's; unread otherwise)."""
         _ = keyed
         configure_mc(TR)   # (trace-time state: the selection's row slots, the MC layout and the wide-step flag are module globals the traced code reads; a re-trace of this launcher after another width's build (flyc.compile at a width's first launch) must see THIS width's values, not the last build's)
         assert_trace_state(TR)
-        body(recv0, recv1, recv2, recv3, cnt, scale, fp, tp, lo, hi).launch(
+        body(recv0, recv1, recv2, recv3, cnt, scale, fp, tp, lo, hi, rot).launch(
             grid=(CTAS,), block=(BLOCK,), smem=HWOFF + 16 + hx.PFW_BYTES, cluster=(CL, 1, 1), stream=stream)
 
     # (13:00 four-arm A/B, e15) at most 4 waves a SIMD's worth of VGPRs (256) with the routed down's 2 tiles in flight
@@ -1190,7 +1205,7 @@ def target_layer(E, Ly):
     if wv < 8:
         layer_part(E, Ly, 0)
         if fx.const_expr(UD):   # (udir: a routed CTA woke them at its UG's entry, in part 0)
-            b = hx.opaque_s(fx.block_idx.x)
+            b = hx.opaque_s(hx.rot_bid())
             if (wv == 0) & (b >= MS.SC0) & (b < MS.SC0 + MS.NSC):
                 hx.nb_wake(E["HWOFF"], Ly - E["L0"] + 1)
         else:
@@ -1200,11 +1215,11 @@ def target_layer(E, Ly):
         if fx.const_expr(not DRS and E["SP"].kvf):   # (attn-d-onepass kvf, lflags 28) the kv CTAs' helpers run this layer's kv rows FIRST, then wave 8's
             # hpp2 C-flag poll: off (the bit clear) keeps the old order below (wave 8 polled C until C's end, so the kv flag -- D's first wait --
             # came after C's end + the kv rows; the kv rows need only A2's flags)
-            bkf_ = hx.opaque_s(fx.block_idx.x)
+            bkf_ = hx.opaque_s(hx.rot_bid())
             if (bkf_ >= AS.KV_CTA0) & ((bkf_ - AS.KV_CTA0) * 4 < TR) & _kvf_bit(E, Ly, True):
                 layer_part(E, Ly, 3)
         if fx.const_expr(not DRS):   # (hpp2) helper wave 8 of a D CTA, a plain layer: C's flags for D's wave 0 (cold block)
-            bh = hx.opaque_s(fx.block_idx.x)
+            bh = hx.opaque_s(hx.rot_bid())
             if hx.unlikely((wv == 8) & (bh < AS.d_geom(TR, E["P"].dg)["DCTA"])):
                 fp, tep = E["fp"], E["tep"]
                 if (hx.gload(fp + (i64(len(FPTRS) + len(ATAB)) + i64(Ly) * len(LKEYS) + i64(LKEYS.index("lflags"))) * 8,
@@ -1238,7 +1253,7 @@ def target_layer(E, Ly):
                             hx.lstore(hx.lds_base() + AS.hpp_word(TR, E["P"].dg), ctg, scope="workgroup")
         if fx.const_expr(not DRS):   # (kvh) the kv CTAs' helpers: this layer's kv rows before they park
             kv0_ = AS.KV_CTA0
-            bk_ = hx.opaque_s(fx.block_idx.x)
+            bk_ = hx.opaque_s(hx.rot_bid())
             if fx.const_expr(E["SP"].kvf):   # (kvf compiled in: here only where the bit is clear)
                 if (bk_ >= kv0_) & ((bk_ - kv0_) * 4 < TR) & _kvf_bit(E, Ly, False):
                     layer_part(E, Ly, 3)
@@ -1338,7 +1353,7 @@ def layer_part(E, Ly, part):
     FLO = S.FRONT_LDS_OFF
     IDXL = S.IDX_LEVELS
     t = hx.opaque_v(fx.thread_idx.x)
-    b = hx.opaque_s(fx.block_idx.x)
+    b = hx.opaque_s(hx.rot_bid())
     w = t // 32
     l = t % 32
     sm = hx.lds_base()

@@ -6,6 +6,7 @@ no launch."""
 
 import importlib
 import os
+from types import SimpleNamespace as NS
 
 import numpy as np
 import pytest
@@ -87,6 +88,76 @@ def test_the_failure_report_names_the_expired_sites_and_the_last_ctas():
     assert "without an exit stamp: 1 [200]" in report and "last exits (CTA: ms): 17: 20.0, " in report
     empty = R.failure_report([0] * R.EXPIRY_WORDS, [0] * 16, 0, np.zeros(D.CTAS, dtype=np.int64), {}, 32)
     assert empty.startswith("expired waits: none; STOP area: none;") and empty.endswith("last exits (CTA: ms): none")
+
+
+def test_the_draft_launch_is_issued_once_and_before_another_path_takes_over():
+    r = R.StepRunner.__new__(R.StepRunner)
+    calls = []
+    r._launch = lambda i, args: calls.append((i, args))
+    r.sampling = NS(launched=lambda: calls.append("launched"), forget=lambda ids: calls.append(("forget", ids)))
+    r._draft_pending = None
+    r.launch_draft()
+    assert calls == []  # nothing held
+    r._draft_pending = ("args",)
+    r.launch_draft()
+    r.launch_draft()
+    assert calls == [(R.DRAFT, ("args",)), "launched"] and r._draft_pending is None
+    calls.clear()
+    r._draft_pending = ("args",)
+    r.forget_drafts(["a"])
+    assert calls == [(R.DRAFT, ("args",)), "launched", ("forget", ["a"])]
+
+
+def test_the_rotation_switch():
+    assert R.rotation_mode(None) is None and R.rotation_mode("off") is None
+    assert R.rotation_mode("vote") == "vote" and R.rotation_mode("2") == 2
+    with pytest.raises(R.MonoUnsupported):
+        R.rotation_mode("4")
+
+
+def stamps(late_from, late=30, seed=0):
+    """Start stamps of 256 CTAs whose cluster groups late_from .. +3 (mod 8) started `late` ticks late."""
+    rng = np.random.default_rng(seed)
+    a = 1_000_000 + rng.integers(0, 5, 256)
+    for cl in range(16):
+        if (cl % 8 - late_from) % 8 < 4:
+            a[cl * 16 : cl * 16 + 16] += late
+    return a.astype(np.int32)
+
+
+@pytest.mark.parametrize("c", range(8))
+def test_the_late_window_is_the_class(c):
+    assert R.rotation_class(stamps(c)) == c
+
+
+def test_the_class_survives_the_counter_wrap_and_a_missing_stamp_is_no_class():
+    a = stamps(5).astype(np.int64) + (2**32 - 1_000_010)
+    assert R.rotation_class((a & 0xFFFFFFFF).astype(np.uint32).view(np.int32)) == 5
+    z = stamps(5)
+    z[7] = 0
+    assert R.rotation_class(z) is None
+
+
+def test_a_request_votes_its_rotation_once():
+    v = R.RotationVote(0)
+    v.begin(("a",))
+    for _ in range(3):
+        v.add(stamps(1))
+    assert v.rot == 3 and v.left == 0  # three alike decide: (-1) % 4
+    v.add(stamps(2))
+    assert v.rot == 3  # decided: no more votes for this request
+    v.begin(("a",))
+    assert v.left == 0
+    v.begin(("b",))
+    assert v.left == R.ROT_VOTE and v.rot == 3  # a new request votes; the rotation stays until it decides
+    for c in (0, 4, 2, 6, 1):  # classes 0 and 4 are the same rotation
+        v.add(stamps(c))
+    assert v.rot == 0 and v.left == 0
+
+
+def test_the_receive_buffer_holds_the_start_stamps():
+    stop, ixr = 1 << 20, (1 << 20) + 8192 + 65536
+    assert R.recv_bytes(stop, ixr) >= ixr + R.IXR_BYTES + R.LITE_BYTES
 
 
 def test_compile_only_is_scoped(monkeypatch):
