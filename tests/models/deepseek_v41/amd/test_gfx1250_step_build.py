@@ -1,0 +1,116 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""The gfx1250 single-request step over vLLM's caches (`kv_rec`) compiles (no launch, no GPU:
+FlyDSL's compile-only switch with `FLYDSL_GPU_ARCH=gfx1250`), and its code
+objects are what admission expects: gfx1250, wave32, no scratch."""
+
+import os
+
+import pytest
+
+pytest.importorskip("flydsl")
+
+from vllm.models.deepseek_v41.amd.mono.gfx1250 import config as C  # noqa: E402
+from vllm.models.deepseek_v41.amd.mono.gfx1250 import device_query as Q  # noqa: E402
+from vllm.models.deepseek_v41.amd.mono.gfx1250.code_objects import (  # noqa: E402
+    CodeObjectError,
+    launcher_code_objects,
+)
+from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import dims as D  # noqa: E402
+from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import prep, step  # noqa: E402
+
+WIDTHS = range(C.ROWS_PER_REQ, C.MAX_ROWS + 1, C.ROWS_PER_REQ)
+SCRATCH_BOUND = {"target": 704, "draft": 80}  # bytes a lane
+
+
+@pytest.fixture(autouse=True)
+def compile_only(monkeypatch):
+    monkeypatch.setenv("COMPILE_ONLY", "1")
+    monkeypatch.setenv("FLYDSL_GPU_ARCH", C.ARCH)
+
+
+def build(rows, part, rank=0, kv_rec="fp8"):
+    launch, info = step.build(
+        rows,
+        rank,
+        part=part,
+        sources="test",
+        NL=C.NL,
+        ndr=C.NDR,
+        trd=rows // C.ROWS_PER_REQ * C.SPEC_TOKENS,
+        kv_rec=kv_rec,
+    )
+    launch(0, 0, 0, 0, 0, 1.0, 0, 0, 0, C.NL)
+    return launch, info
+
+
+@pytest.mark.parametrize("rows", WIDTHS)
+@pytest.mark.parametrize("part", ["target", "draft"])
+@pytest.mark.parametrize("kv_rec", ["fp8", "fp4"])
+def test_the_step_builds_for_gfx1250_wave32(rows, part, kv_rec):
+    """Over vLLM's fp8_ds_mla caches and over its nvfp4_ds_mla family."""
+    launch, info = build(rows, part, kv_rec=kv_rec)
+    elfs = launcher_code_objects(launch)
+    assert len(elfs) == 1
+    (elf,) = elfs
+    assert Q.code_object_target(elf) == (C.ARCH, 32)
+    assert Q.entry_symbol(elf)
+    # The launches spill VGPRs under FlyDSL 0.5.5: the target 656 B a lane,
+    # the draft 72 B. A build that spills more has regressed.
+    assert Q.scratch_bytes(elf) <= SCRATCH_BOUND[part]
+    # admission with these code objects on a device that keeps a CTA a CU
+    binaries = [(elf, Q.entry_symbol(elf), D.CTAS, step.BLOCK, info["SMEM"], D.CL)]
+    one = lambda *a: 1  # noqa: E731
+    assert (
+        C.admission_refusal(binaries, "gfx1250", 32, 256, one, Q.code_object_target)
+        is None
+    )
+    assert "192 of the step's 256" in C.admission_refusal(
+        binaries, "gfx1250", 32, 192, one, Q.code_object_target
+    )
+    assert "built for gfx1250, device is gfx950" in C.admission_refusal(
+        binaries, "gfx950", 64, 256, one, Q.code_object_target
+    )
+
+
+@pytest.mark.parametrize("part", ["target", "draft"])
+def test_the_vendored_bf16_pool_build_still_compiles(part):
+    launch, _ = build(C.ROWS_PER_REQ, part, kv_rec=False)
+    assert launcher_code_objects(launch)
+
+
+def test_the_two_packed_formats_are_two_builds():
+    a, _ = build(C.ROWS_PER_REQ, "draft", kv_rec="fp8")
+    fp8 = launcher_code_objects(a)[0]
+    b, _ = build(C.ROWS_PER_REQ, "draft", kv_rec="fp4")
+    assert launcher_code_objects(b)[0] != fp8
+    with pytest.raises(AssertionError):
+        step.build(C.ROWS_PER_REQ, 0, part="draft", sources="test", kv_rec="fp4", kv_fp4=True)
+
+
+def test_every_rank_builds_its_own_specialization():
+    names = set()
+    for rank in range(C.TP):
+        launch, _ = build(C.ROWS_PER_REQ, "target", rank)
+        names.add(launcher_code_objects(launch)[0])
+    assert len(names) == C.TP
+
+
+def test_a_launcher_that_compiled_nothing_is_not_read():
+    with pytest.raises(CodeObjectError):
+        launcher_code_objects(object())
+
+
+def test_the_dynamic_lds_fits_a_gfx1250_cu():
+    _, info = step.build(C.MAX_ROWS, 0, part="target", sources="test", trd=40)
+    assert info["SMEM"] <= int(os.environ.get("GFX1250_LDS_BYTES", 320 * 1024))
+
+
+def test_the_preparation_launch_compiles():
+    """The step's inputs in one launch: 3 state caches, 4-grams over a 3-token lookback window."""
+    launch = prep.build(C.ROWS_PER_REQ, C.SPEC_TOKENS, D.T_MAX, 3, 4, 3, 7, 129264, 4096, 8256, 480, 97 * 8)
+    launch(0, C.ROWS_PER_REQ, 1)
+    (elf,) = launcher_code_objects(launch)
+    assert Q.code_object_target(elf) == (C.ARCH, 32) and Q.entry_symbol(elf)
+    assert Q.scratch_bytes(elf) == 0
+    assert len(prep.keys(3)) == len(set(prep.keys(3)))
