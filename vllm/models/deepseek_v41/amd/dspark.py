@@ -66,6 +66,7 @@ from .model import (
 )
 from .mono import draft_ctx, draft_embed, glue
 from .mono.draft_ctx import shared_mxfp8_input
+from .mono.gfx1250 import seam as gfx1250_seam
 from .mono_decode import flush as mono_flush
 from .mono_decode import link_layers
 from .ops import draft_lm_head
@@ -395,6 +396,9 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         )
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
         self.set_moe_parameters()
+        # --monokernel on gfx1250: the step kernel reads this model's weights
+        # and sets `step_drafts` (DSparkSpeculator.propose) once it serves.
+        gfx1250_seam.register_draft(self)
 
     def set_moe_parameters(self) -> None:
         collect_moe_layers(

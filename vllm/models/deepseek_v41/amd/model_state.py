@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """ROCm model state of DeepSeek-V4.1: the gfx950 --monokernel step glue (fused
-SWA metadata, fused LM head and sampler). Otherwise every override defers to the
+SWA metadata, fused LM head and sampler) and the gfx1250 --monokernel step
+kernel's seam (mono/gfx1250/seam.py). Otherwise every override defers to the
 parent.
 """
 
@@ -13,6 +14,7 @@ import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.models.deepseek_v41.amd.mono import swa_group_meta
 from vllm.models.deepseek_v41.amd.mono.glue import step_glue_on
+from vllm.models.deepseek_v41.amd.mono.gfx1250 import seam as gfx1250_seam
 from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
 
 logger = init_logger(__name__)
@@ -20,6 +22,7 @@ logger = init_logger(__name__)
 
 class DeepseekV41RocmModelState(DeepseekV41ModelState):
     _mono_head: Any = None
+    _step_seam: Any = None  # gfx1250: the step kernel's seam
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -42,6 +45,27 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
         prelaunched: list[Any] = []
         if not for_capture:
             self._step_batch = input_batch
+            if self._step_seam is not None:
+                # gfx1250: a batch the step kernel takes reads the block tables
+                # and slot mappings directly; no builder runs for it, unless
+                # the kernel declines the step once the forward has it.
+                def regular() -> dict[str, Any]:
+                    return super(DeepseekV41RocmModelState, self)._build_attn_metadata(
+                        input_batch,
+                        cudagraph_mode,
+                        block_tables,
+                        slot_mappings,
+                        attn_groups,
+                        kv_cache_config,
+                        ubatch_idx=ubatch_idx,
+                        model_specific_attn_metadata=model_specific_attn_metadata,
+                    )
+
+                step = self._step_seam.step_metadata(
+                    input_batch, block_tables, slot_mappings, attn_groups, regular
+                )
+                if step is not None:
+                    return step
             if step_glue_on():
                 prelaunched = swa_group_meta.prelaunch_swa(
                     input_batch,
@@ -72,7 +96,8 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
 
     def _upload_replay_start(self, values: Any, num_reqs: int) -> Any:
         # No replaying request: skip the host-to-device copy (unread then).
-        if step_glue_on() and not values.any():
+        seam = self._step_seam
+        if (step_glue_on() or (seam is not None and seam.batch is not None)) and not values.any():
             if self._zero_replay_start is None:
                 self._zero_replay_start = torch.zeros_like(self._replay_start)
             return self._zero_replay_start[:num_reqs]
@@ -100,8 +125,27 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
 
         return draft_prepare.prepare_groups(shared, groups)
 
+    # -- the gfx1250 step kernel (mono/gfx1250) ------------------------------
+    def step_runs_eagerly(self, batch_req_state: Any) -> bool:
+        seam = self._step_seam
+        return seam is not None and seam.takes(batch_req_state)
+
+    def _step_samplers(self, sampler: Any) -> tuple[Any, Any]:
+        from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
+
+        seam = gfx1250_seam.StepSeam(self.vllm_config, self.model, sampler)
+        spec = self.vllm_config.speculative_config
+        rejection = RejectionSampler(sampler, spec, self.device)
+        self._step_seam = seam
+        return (
+            gfx1250_seam.step_sampler(sampler, seam),
+            gfx1250_seam.step_sampler(rejection, seam),
+        )
+
     # -- fused LM head / sampling / verify (mono/lm_head) ------------------
     def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
+        if gfx1250_seam.on(self.vllm_config):
+            return self._step_samplers(sampler)
         if not self._mono_head_supported():
             return super().custom_sampler(sampler)
         from vllm.models.deepseek_v41.amd.mono.lm_head.head import MonoLmHead
@@ -202,6 +246,10 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
         return head is not None and head.post_update_done(sampled_tokens)
 
     def compute_sample_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        seam = self._step_seam
+        if seam is not None and seam.served is not None:
+            # The step kernel sampled and verified; nothing reads these logits.
+            return hidden_states.new_empty((hidden_states.shape[0], 0))
         head, batch, self._step_batch = self._mono_head, self._step_batch, None
         if (
             head is not None

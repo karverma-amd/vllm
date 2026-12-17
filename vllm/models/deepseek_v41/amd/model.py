@@ -85,6 +85,7 @@ from vllm.models.deepseek_v41.amd.mhc import (
     supports_mhc_seam,
 )
 from vllm.models.deepseek_v41.amd.mono import glue
+from vllm.models.deepseek_v41.amd.mono.gfx1250 import seam as gfx1250_seam
 from vllm.models.deepseek_v41.amd.mono_decode import (
     MonoDecodeLayer,
     link_layers,
@@ -987,15 +988,30 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         inputs_embeds: torch.Tensor | None = None,
         lookback_token_ids: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors:
-        if get_pp_group().is_first_rank:
-            if inputs_embeds is not None:
-                hidden_states = inputs_embeds
-            else:
-                hidden_states = self.embed_input_ids(input_ids)
-        else:
-            assert intermediate_tensors is not None
-            hidden_states = intermediate_tensors["hidden_states"]
+        # --monokernel on gfx1250: a decode step the step kernel serves is its
+        # two launches (mono/gfx1250/seam.py), not the layers below.
+        step = gfx1250_seam.serving()
+        if step is not None:
+            return step.forward(
+                self,
+                input_ids,
+                positions,
+                intermediate_tensors,
+                inputs_embeds,
+                lookback_token_ids,
+            )
+        return self.forward_layers(
+            input_ids, positions, intermediate_tensors, inputs_embeds, lookback_token_ids
+        )
 
+    def engram_hashes(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        lookback_token_ids: torch.Tensor | None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """The step's Engram n-gram hashes and keep mask, with every Engram
+        layer's embedding rows staged for them."""
         # Engram n-gram hashes for the whole (flattened) batch, computed once
         # on the full token stream — before any sequence-parallel sharding —
         # and consumed by the engram layers (1 and 14) below. Profile runs
@@ -1059,6 +1075,28 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                         engram.prepare_embeddings(
                             gathered_hashes[:, engram.layer_hash_index]
                         )
+        return engram_hashes, engram_mask
+
+    def forward_layers(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None,
+        inputs_embeds: torch.Tensor | None = None,
+        lookback_token_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor | IntermediateTensors:
+        if get_pp_group().is_first_rank:
+            if inputs_embeds is not None:
+                hidden_states = inputs_embeds
+            else:
+                hidden_states = self.embed_input_ids(input_ids)
+        else:
+            assert intermediate_tensors is not None
+            hidden_states = intermediate_tensors["hidden_states"]
+
+        engram_hashes, engram_mask = self.engram_hashes(
+            input_ids, positions, lookback_token_ids
+        )
 
         full_num_tokens = positions.shape[0]
         if self.use_sequence_parallel:
