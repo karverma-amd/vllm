@@ -12,6 +12,7 @@ pytest.importorskip("flydsl")
 
 from vllm.models.deepseek_v41.amd.mono.gfx1250 import config as C  # noqa: E402
 from vllm.models.deepseek_v41.amd.mono.gfx1250 import device_query as Q  # noqa: E402
+from vllm.models.deepseek_v41.amd.mono.gfx1250 import runner as R  # noqa: E402
 from vllm.models.deepseek_v41.amd.mono.gfx1250.code_objects import (  # noqa: E402
     CodeObjectError,
     launcher_code_objects,
@@ -29,7 +30,7 @@ def compile_only(monkeypatch):
     monkeypatch.setenv("FLYDSL_GPU_ARCH", C.ARCH)
 
 
-def build(rows, part, rank=0, kv_rec="fp8", rotate=False):
+def build(rows, part, rank=0, kv_rec="fp8"):
     launch, info = step.build(
         rows,
         rank,
@@ -39,7 +40,6 @@ def build(rows, part, rank=0, kv_rec="fp8", rotate=False):
         ndr=C.NDR,
         trd=rows // C.ROWS_PER_REQ * C.SPEC_TOKENS,
         kv_rec=kv_rec,
-        rotate=rotate,
     )
     launch(0, 0, 0, 0, 0, 1.0, 0, 0, 0, C.NL, 0)
     return launch, info
@@ -56,8 +56,8 @@ def test_the_step_builds_for_gfx1250_wave32(rows, part, kv_rec):
     (elf,) = elfs
     assert Q.code_object_target(elf) == (C.ARCH, 32)
     assert Q.entry_symbol(elf)
-    # The launches spill VGPRs under FlyDSL 0.5.5: the target 656 B a lane,
-    # the draft 72 B. A build that spills more has regressed.
+    # The launches spill VGPRs under FlyDSL 0.5.5: the target 688 B a lane,
+    # the draft 8 B. A build that spills more has regressed.
     assert Q.scratch_bytes(elf) <= SCRATCH_BOUND[part]
     # admission with these code objects on a device that keeps a CTA a CU
     binaries = [(elf, Q.entry_symbol(elf), D.CTAS, step.BLOCK, info["SMEM"], D.CL)]
@@ -89,20 +89,8 @@ def test_the_two_packed_formats_are_two_builds():
         step.build(C.ROWS_PER_REQ, 0, part="draft", sources="test", kv_rec="fp4", kv_fp4=True)
 
 
-@pytest.mark.parametrize("part", ["target", "draft"])
-def test_the_rotating_build_is_its_own_code(part):
-    """The cluster rotation (`rotate`): the role index from the launch's
-    `rot` argument, and the target's start stamps; no more spills."""
-    off, _ = build(C.ROWS_PER_REQ, part)
-    on, _ = build(C.ROWS_PER_REQ, part, rotate=True)
-    (elf,) = launcher_code_objects(on)
-    assert elf != launcher_code_objects(off)[0]
-    assert Q.scratch_bytes(elf) <= SCRATCH_BOUND[part]
-
-
-def test_the_start_stamps_are_past_every_peer_written_area():
-    assert step.LITE_OFF == step.IXR_OFF + step.IXR_BYTES
-    assert step.LITE_OFF >= step.STOP_OFF + 8192 + 256 * 16 * 16
+def test_the_start_stamps_are_past_the_stop_area():
+    assert step.LITE_PAD >= R.STOP_WORDS * 4
 
 
 def test_every_rank_builds_its_own_specialization():

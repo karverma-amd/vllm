@@ -192,7 +192,6 @@ TPTRS_ROLE = {
     "qlog": STATE,  # [MAX_REQ][5][VR] f32: this rank's draft logits of the last kernel step (its prob drafts' q)
     "prow": SCRATCH,
     "qids": STATE,  # [MAX_REQ][5] i32: the drafts qlog was kept for (-1 at start)
-    "rks": SCRATCH,  # the router union's task pairs (in tail.TPTRS only where the width plan allocates it)
 }
 
 # context-KV table (draft_ctx.CTPTRS)
@@ -273,11 +272,7 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
     S, FS, MS, HF = K["attention"], K["front"], K["moe"], K["head"]
     M = K["step"]
     T, H = T_MAX, FS.H
-    # the head's input: the bf16 rows, then (front.xh_out) their MXFP8 rows and codes
-    xh_bytes = max(T * HF.HID * 2 + HF.HID * 2, 16 * ((T + 15) // 16) * (3 * HF.HID + HF.HID // 32))
-    QV = max(S.smem_layout(T, r)["QV"] for r in S.WP.DGEOM_ALL)  # (either D geometry the width plan builds)
-    d_slots = max(256, max(S.d_geom(T, r)["ncl"] for r in S.WP.DGEOM_ALL) * S.CL)  # D's (row cluster, key segment) slots
-    tp_words = 256 * 3 * ((T * 10 + 2) // 3)  # attention.tp_allreduce: TPG * 3 words a CTA
+    QV = S.smem_layout(T)["QV"]
     G = FS.NG * FS.CL * FS.TG
     IP = M.TK
     level_stride = max(
@@ -294,8 +289,8 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
         "qrs": T * S.QL // 32,
         "kvn": T * S.KVD * 2,
         "q": T * S.NQ * 2,
-        "apart": d_slots * QV * S.HD * 2,
-        "aml": d_slots * QV * 2 * 4,
+        "apart": 256 * QV * S.HD * 2,
+        "aml": 256 * QV * 2 * 4,
         "o8": T * S.NQ,
         "os_": T * S.NQ // 32,
         "y8": T * S.NWOA,
@@ -303,7 +298,7 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
         "ypart": 256 * T * 32 * 4,
         "out": T * S.HID * 4,
         "opart": 256 * T * 80 * 4,
-        "tpout": tp_words * 4,
+        "tpout": 256 * 480 * 4,
         "x8": T * S.HID,
         "xs": T * S.HID // 32 * 4,
         # FFN front, MoE
@@ -314,10 +309,10 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
         "comb": T * 64,
         "Rout": T * 4 * H * 2,
         "xn": T * H * 2,
-        "fx8": T * H,
-        "fxs": T * H // 32,
+        "fx8": T * H * 3 // 2,
+        "fxs": T * H // 32 * 2,
         "part": G * 32 * 4,
-        "plog": G * FS.NE * 4 + M.plog_extra(T),  # + the plog regions that grow with the rows (step.plog_map)
+        "plog": G * FS.NE * 4,
         "cand": G * FS.TOPK * 8,
         "cands": G * FS.TOPK * 4,
         "npre": T * 16,
@@ -325,16 +320,15 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
         "ncomb": T * 64,
         "ids": T * FS.TOPK * 4,
         "wts": T * FS.TOPK * 4,
-        # the routed picks (bf16, row * TOPK + k), then the shared expert's rows f32 (moe.moe_combine / dn_row)
-        "mout": (T * (FS.TOPK + 1) + 1) * H * 4,
-        "mid8": MS.MID8_BYTES,
-        "midc": MS.MIDC_BYTES,
+        "mout": (48 * 6 + 48 + 1) * H * 4,
+        "mid8": MS.NE * MS.MAXTOK * MS.MROW,
+        "midc": MS.NE * MS.MAXTOK * MS.CROW,
         "aRout": T * 4 * H * 2,
         "axn": T * H * 2,
         "anpre": T * 16,
         "anpost": T * 16,
         "ancomb": T * 64,
-        "tp2out": tp_words * 4,
+        "tp2out": 256 * 480 * 4,
         "cyc": 256 * 32 * 8 * 2,
         "y1": T * H * 2,
         "y2": T * H * 2,
@@ -359,15 +353,15 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
         "dpre": T * 16,
         "dpost": T * 16,
         "dcomb": T * 64,
-        "eng8": 2 * T * 6144,  # 2 slots x up to T rows (engram._enga_share)
-        "engs": 2 * T * 192,
+        "eng8": T * 6144,
+        "engs": T * 192,
         "engkv": 2 * T * 25600 * 2,   # (engentry) a slot an Engram layer
         "engpart": 768 * 16 * 4,
         "mroute": T * FS.TOPK * 4,
         "mchist": M.MC_BYTES,
         "englook": 2 * 64 * 8,
         # step tail
-        "xh": xh_bytes,
+        "xh": T * HF.HID * 2,
         "logits": T * HF.VR * 4,
         "s0": T * 5 * 24,  # sample records
         "s1": T * 5 * 256 * 4,
@@ -378,14 +372,11 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
         "outtok": T * 4,
         "verdict": 3 * D.MAX_REQ * 4,
         "anc": D.MAX_REQ * 4,
-        "dh": xh_bytes,
+        "dh": T * HF.HID * 2,
         "dlog": T * HF.VR * 4,
         "mids": TD_MAX * 4,
         "mids64": TD_MAX * 8,
-        # sample.COM_*: the commit words, the target launch's start stamp, then its CTAs' exit stamps
         "tcom": (K["sample"].COM_EXIT + K["sample"].COM_NEXIT) * 8,
-        # the router union's task pairs (front.RKS_BYTES), where the width plan allocates them
-        **({"rks": 6 * 12 * (16384 + 64)} if "rks" in K["tail"].TPTRS else {}),
         "outsl": 2 * D.MAX_REQ * 6 * 4 + 2 * 3 * D.MAX_REQ * 4,
         "outh": 2 * D.MAX_REQ * 6 * 4 + 2 * 3 * D.MAX_REQ * 4,  # (the runner replaces it with pinned host memory)
         "memb": TD_MAX * 256 * 2,

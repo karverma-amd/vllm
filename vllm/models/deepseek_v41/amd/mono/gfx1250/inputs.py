@@ -30,10 +30,10 @@ RATIOS = (1, 2)
 # forced acceptance's marker in a request's bonus row (`kernels.sample`): that
 # row verifies no draft, so its words 5..7 are free
 SIM_MAGIC = 0x53494D41
-# the sampling row whose word 7 is the step's output slot, past every served row (`kernels.sample.OUT_SLOT_ROW`), and
-# the rows of the sampling words (`kernels.sample.SP_ROWS`): the runner checks both against the kernel's
-OUT_SLOT_ROW = 47 if D.SERVE_MAX_ROWS < 48 else D.SERVE_MAX_ROWS
-SP_ROWS = max(T, OUT_SLOT_ROW + 1)
+# the sampling row whose word 7 is the step's output slot (`kernels.sample.OUT_SLOT_ROW`: the last request's bonus
+# row, whose words 5..7 are free), and the rows of the sampling words: the runner checks both against the kernel's
+OUT_SLOT_ROW = 47
+SP_ROWS = T
 INT64_MIN = -(1 << 63)
 NGRAM = 4  # Engram's n-gram: a row's token and the 3 before it (`kernels.engram.NGR`)
 SNAP_BLOCKED, SNAP_NO_LOOKUP = -1, -2  # a snapshot word that blocks the n-gram; a row that looks nothing up
@@ -209,6 +209,8 @@ class SamplingRows:
         n = req * ROWS
         if n > T:
             raise MonoUnsupported(f"{req} requests")
+        if self.forced is not None and n > OUT_SLOT_ROW:  # its fraction and the output slot: the same word
+            raise MonoUnsupported(f"forced acceptance with {req} requests")
         temps = np.asarray(temperatures, dtype=np.float32)[:req]
         greedy = temps == 0
         inv_t = np.where(greedy, 1.0, 1.0 / np.maximum(temps, 1e-6)).astype(np.float32)

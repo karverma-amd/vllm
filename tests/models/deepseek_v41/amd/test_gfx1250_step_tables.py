@@ -15,7 +15,6 @@ pytest.importorskip("flydsl")
 from vllm.models.deepseek_v41.amd.mono.gfx1250 import buffers as B  # noqa: E402
 from vllm.models.deepseek_v41.amd.mono.gfx1250 import tables as TB  # noqa: E402
 from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import dims as D  # noqa: E402
-from vllm.models.deepseek_v41.amd.mono.gfx1250.plan import width_plan as WP  # noqa: E402
 
 P = "vllm.models.deepseek_v41.amd.mono.gfx1250.kernels."
 K = {n: importlib.import_module(P + n) for n in (
@@ -145,7 +144,7 @@ def test_the_rows_address_vllm_caches(stub_weights, kv_rec):
     assert r5["mkv"] == target.layers[2].attn.kv_cache.data_ptr()
     assert (r5["mstr"], r5["msh"]) == (64 * TB.MAIN_RECORD[kv_rec], 6)
     assert r5["ksel"] == t.irow[2].data_ptr() and r5["knsel"] == t.step["ibound2"].data_ptr()
-    assert r5["ibat"] == 0 and r5["lflags"] == WP.lflags_switches(5, NL, NDR)  # it runs no scorer: the switch bits only
+    assert r5["ibat"] == 0 and r5["lflags"] == 0  # it runs no scorer
     r2, a2 = row(t, 2), target.layers[2].attn
     assert r2["iplane"] == r2["cplane"] == a2.indexer.k_cache.kv_cache.data_ptr()
     assert (r2["istr"], r2["irpp"], r2["cprow"], r2["crpp"]) == (64 * TB.INDEX_RECORD, 64, 64, 64)
@@ -159,7 +158,7 @@ def test_the_rows_address_vllm_caches(stub_weights, kv_rec):
     assert row(t, 26)["isel"] == t.isel[26].data_ptr()
     # window-only layers and the draft's: the step's window keys
     assert row(t, 0)["ksel"] == t.step["ksel"].data_ptr() and row(t, 0)["mkv"] == 0
-    assert row(t, NL + 1)["ksel"] == t.step["ksel_d"].data_ptr() + B.T_MAX * 512 * 4
+    assert row(t, NL + 1)["ksel"] == t.step["ksel_d"].data_ptr() + B.T_MAX * 512 * 16
     assert [row(t, Ly)["lflags"] & 16 for Ly in range(NL - 5, NL)] == [0, 16, 16, 16, 0]
     # the row before an Engram layer holds its weights; the entry looks its rows up (no staged embeddings)
     assert row(t, 0)["engw"] == t.engram[1]["engw"].data_ptr() and row(t, 0)["engemb"] == 0
@@ -167,7 +166,7 @@ def test_the_rows_address_vllm_caches(stub_weights, kv_rec):
     # the entries: layer 0's and draft layer 0's caches, no layer flags (their rows' switch bits only)
     for entry, block in ((TB.ENTRY_TARGET, 0), (TB.ENTRY_DRAFT, NL)):
         assert row(t, entry)["wkv"] == row(t, block)["wkv"]
-        assert row(t, entry)["lflags"] == WP.lflags_switches(entry, NL, NDR)
+        assert row(t, entry)["lflags"] == 0
 
 
 def test_a_step_binds_its_block_tables_once(stub_weights):

@@ -65,13 +65,10 @@ KERNEL_MODULES = (
     "device attention front moe draft_ctx head sample_common sample markov tail step prep"
 ).split()
 STOP_WORDS = 16  # int32 words of a receive buffer's STOP area: [0] the STOP word, [4 + rank] the site + 1 it stopped at
-IXR_BYTES = (D.SERVE_MAX_ROWS + 24) * 512 * 8  # the index selections' exchange area past the STOP area (step.IXR_OFF)
-LITE_BYTES = 4 * D.CTAS  # a rotating build's start stamps past the exchange area (step.LITE_OFF)
+LITE_BYTES = 4 * D.CTAS  # the target launch's CTA start stamps, `step.LITE_PAD` past the STOP word
 ROT_N = 4  # the cluster rotations: whole-cluster shifts 0..3 reach every split of the 8 cluster groups
 ROT_VOTE = 5  # a request's steps whose start stamps vote its rotation (one step's class is wrong ~3% of the time)
-POLL_EXPIRY_OFF = 8 << 20  # bytes into the pinned `outh`: the kernel's wait-expiry words (step.py tmo_ctx)
 STEP_MS_LIMIT = 18000.0  # a wait that runs out costs its launch >= 20 s; a step is a few ms
-EXPIRY_WORDS = 64  # the kernel's wait-expiry words at POLL_EXPIRY_OFF: one a site id below 64 (device.poll_fail)
 STOP_GRACE_S = 60.0  # longer than a stuck peer's remaining bounded waits (~20 s each)
 STATS_STEPS = 256  # served steps a statistics line
 STATS_PERIOD_MS = 100.0  # a longer start-to-start time is the wait for a request, not a step's period
@@ -116,19 +113,10 @@ class StepTimeout(RuntimeError):
     arrive in time): the step's results were computed on stale data."""
 
 
-def failure_report(
-    expiry: list[int], stop: list[int], start: int, exits: np.ndarray, site_names: dict[int, str], wait0: int,
-) -> str:
-    """What a failed target launch left: the wait sites whose expiry word it
-    wrote (site name: the launch epoch it wrote), the STOP area's nonzero words,
-    and the CTAs that never stamped their exit or stamped it last (ms past
-    CTA 0's entry)."""
-    def name(i: int) -> str:
-        if i in site_names:
-            return site_names[i]
-        return f"global wait {i - wait0}" if i >= wait0 else f"site {i}"
-
-    expired = ", ".join(f"{name(i)} (site {i}): {w:#x}" for i, w in enumerate(expiry) if w) or "none"
+def failure_report(stop: list[int], start: int, exits: np.ndarray) -> str:
+    """What a failed target launch left: the STOP area's nonzero words, and
+    the CTAs that never stamped their exit or stamped it last (ms past CTA
+    0's entry)."""
     words = ", ".join(f"[{i}] {w & 0xFFFFFFFF:#x}" for i, w in enumerate(stop) if w) or "none"
     unstamped = np.flatnonzero(exits == 0)
     stamped = np.flatnonzero(exits != 0)
@@ -137,23 +125,22 @@ def failure_report(
         order = stamped[np.argsort(exits[stamped])[::-1][:6]]
         last = ", ".join(f"{int(c)}: {(int(exits[c]) - start) / 1e5:.1f}" for c in order)
     return (
-        f"expired waits: {expired}; STOP area: {words}; CTAs without an exit stamp: "
+        f"STOP area: {words}; CTAs without an exit stamp: "
         f"{unstamped.size} {unstamped[:16].tolist()}; last exits (CTA: ms): {last or 'none'}"
     )
 
 
-def recv_bytes(stop_off: int, ixr_off: int) -> int:
+def recv_bytes(stop_off: int, lite_off: int) -> int:
     """Bytes of a rank's receive buffer: the two parity halves (the step epoch
-    flips between them), the STOP area at `stop_off`, the kernel's failure
-    records and wait map past it, then the index selections' exchange area at
-    `ixr_off`; rounded to 2 MB."""
-    assert ixr_off > stop_off
-    return -(-(ixr_off + IXR_BYTES + LITE_BYTES) // (2 << 20)) * (2 << 20)
+    flips between them), the STOP area at `stop_off`, then the target launch's
+    start stamps at `lite_off`; rounded to 2 MB."""
+    assert lite_off >= stop_off + STOP_WORDS * 4
+    return -(-(lite_off + LITE_BYTES) // (2 << 20)) * (2 << 20)
 
 
 def rotation_mode(value: str | None) -> str | int | None:
-    """`ROTATION_ENV`: unset or "off" builds the step without rotation;
-    "vote" rotates each request by its first steps' start stamps; "0".."3"
+    """`ROTATION_ENV`: unset or "off" runs every step at rotation 0 (the
+    identity); "vote" rotates each request by its first steps' start stamps; "0".."3"
     a fixed rotation (an A/B arm)."""
     if value in (None, "", "off"):
         return None
@@ -215,16 +202,6 @@ class RotationVote:
                 p, self.rot, d, self.rank, self.changes,
             )
             self.rot = d
-
-
-def expiry_bytes(params: dict) -> int:
-    """Bytes the kernel may write past `POLL_EXPIRY_OFF` of the pinned `outh`
-    when a wait runs out, for the width plan's process parameters."""
-    if params["barstamp"]:
-        return 65536 + 40 * 256 * 32 + 256 * 16 * 4 * 4
-    if params["awsplit"]:
-        return 65536 + 40 * 256 * 32
-    return 16896
 
 
 def step_ms(start: int, exits: np.ndarray) -> float:
@@ -327,11 +304,11 @@ class StepRunner:
             self.K = {n: importlib.import_module(f"{KERNELS}.{n}") for n in KERNEL_MODULES}
         except Exception as err:  # a kernel source this FlyDSL cannot import: identical on every rank
             raise MonoUnsupported(f"step kernel import: {type(err).__name__}: {err}") from err
-        M, SP, WP = self.K["step"], self.K["sample"], self.K["attention"].WP
+        M, SP = self.K["step"], self.K["sample"]
         miss = buffers.check_catalog(self.K)
         if miss:
             raise MonoUnsupported(f"pointer catalog out of date: {miss[:4]}")
-        if (SP.OUT_SLOT_ROW, SP.SP_ROWS) != (OUT_SLOT_ROW, SP_ROWS) or SP.COM_NEXIT < D.CTAS:
+        if SP.OUT_SLOT_ROW != OUT_SLOT_ROW or SP_ROWS != buffers.T_MAX or SP.COM_NEXIT < D.CTAS:
             raise MonoUnsupported("sampling layout: the output slot's row, the sampling rows or the exit stamps")
         if M.ES.NGR != NGRAM:
             raise MonoUnsupported(f"Engram n-grams of {M.ES.NGR} tokens")
@@ -342,22 +319,17 @@ class StepRunner:
             n: torch.zeros(b, dtype=torch.uint8, device=self.device)
             for n, b in buffers.scratch_bytes(self.K, NL + NDR).items()
         }
-        # the verify also writes its outputs to pinned host memory, and a wait that runs out its expiry words past
-        # POLL_EXPIRY_OFF of it
-        self.scratch["outh"] = torch.zeros(
-            max(self.scratch["outh"].numel(), POLL_EXPIRY_OFF + expiry_bytes(WP.params_from())),
-            dtype=torch.uint8, pin_memory=True,
-        )
-        if (M.IXR_BYTES, M.LITE_OFF, M.LITE_BYTES) != (IXR_BYTES, M.IXR_OFF + IXR_BYTES, LITE_BYTES):
-            raise MonoUnsupported("receive buffer: the exchange area or the start stamps moved")
-        nbytes = recv_bytes(M.STOP_OFF, M.IXR_OFF)
+        # the verify also writes its outputs to pinned host memory
+        self.scratch["outh"] = torch.zeros(self.scratch["outh"].numel(), dtype=torch.uint8, pin_memory=True)
+        lite_off = M.STOP_OFF + M.LITE_PAD
+        nbytes = recv_bytes(M.STOP_OFF, lite_off)
         # fine-grained: the step's few-word peer pushes (Markov, sampling) waited ~80-100 us for an uncached store
         try:
             self.peer = PeerBuffer(nbytes, self.cpu_group, self.rank, TP, self.device, fine_grained=True)
         except PeerUnsupported as err:
             raise MonoUnsupported(str(err)) from err
         self.recv = [int(a) for a in self.peer.addresses.tolist()]
-        # past the halves: the STOP area, the failure records, the wait map and the selections' exchange area, zeroed
+        # past the halves: the STOP area and the start stamps, zeroed
         # once (the construction's collectives order it before any peer's write; a stop is final)
         self.peer.bytes[M.STOP_OFF :].zero_()
         self._stop = self.peer.bytes[M.STOP_OFF : M.STOP_OFF + STOP_WORDS * 4].view(torch.int32)
@@ -374,7 +346,7 @@ class StepRunner:
         self._vote = RotationVote(self.rank)
         if isinstance(self._rotation, int):
             self._vote.rot = self._rotation
-        self._lite = self.peer.bytes[M.LITE_OFF : M.LITE_OFF + LITE_BYTES].view(torch.int32)
+        self._lite = self.peer.bytes[lite_off : lite_off + LITE_BYTES].view(torch.int32)
         self._lite_host = torch.zeros(D.CTAS, dtype=torch.int32, pin_memory=True)
         self._lite_owed = False
         self._stats = StepStats()
@@ -390,7 +362,7 @@ class StepRunner:
         self._prep_keys = self.K["prep"].keys(len(self.tables.caches["state"]))
         self._ptab = torch.zeros(len(self._prep_keys), dtype=torch.int64, device=self.device)
         self._prep_bound = None
-        self._sources = source_digest("gfx1250/kernels", "gfx1250/plan")  # (the width plan's rules decide traced code)
+        self._sources = source_digest("gfx1250/kernels")
         self._graph: tuple | None = None  # (key, {rotation: the step's CUDA graph})
         self._seen = None
         self._draft_pending: tuple | None = None  # the last step's draft launch arguments (`launch_draft`)
@@ -422,7 +394,7 @@ class StepRunner:
         M = self.K["step"]
         built = [
             M.build(ROWS_PER_REQ, self.rank, NL=NL, ndr=NDR, trd=D.DSPARK_W, part=part,
-                    sources=self._sources, kv_rec=self.kv_rec, rotate=self._rotation is not None)
+                    sources=self._sources, kv_rec=self.kv_rec)
             for part in ("target", "draft")
         ]
         look, S = self.tables.lookup, self.scratch
@@ -492,11 +464,9 @@ class StepRunner:
         reports its own sites before this rank's exit unmaps the buffers it
         polls."""
         time.sleep(STOP_GRACE_S)
-        hx = self.K["device"]
-        expiry = self.scratch["outh"][POLL_EXPIRY_OFF : POLL_EXPIRY_OFF + 4 * EXPIRY_WORDS].view(torch.int32).tolist()
         t0, e0, _ = self._stamps
         stamps = self._stamps_host.numpy()
-        report = failure_report(expiry, stop, int(stamps[0]), stamps[e0 - t0 :], hx._SITE_NAMES, hx.SITE_WAIT0)
+        report = failure_report(stop, int(stamps[0]), stamps[e0 - t0 :])
         positions, req_ids = self._last_step
         logger.error(
             "gfx1250 step: rank %d, launch %d failed: %s; the next step's requests %s at positions %s",
