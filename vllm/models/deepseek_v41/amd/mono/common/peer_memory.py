@@ -44,8 +44,10 @@ class _DeviceBytes:
 
 
 class PeerBuffer:
-    """One uncached buffer per rank, every rank holding every peer's address
-    (`addresses`, int64, indexed by TP rank). What lives where, and why no rank
+    """One uncached (or, `fine_grained`, coherent cached) buffer per rank, every
+    rank holding every peer's address (`addresses`, int64, indexed by TP rank).
+    Fine-grained memory is for kernels whose peer pushes are a few words: an
+    uncached store takes ~80-100 us to become visible to the reader. What lives where, and why no rank
     overwrites a peer's unread data, is the model's layout's to say.
 
     The constructor is collective over `group` (the handle exchange, then an
@@ -61,8 +63,13 @@ class PeerBuffer:
         rank: int,
         npes: int,
         device: torch.device,
+        fine_grained: bool = False,
     ):
-        self.local = UncachedIpcHeap.alloc_uncached(nbytes)
+        self.local = (
+            UncachedIpcHeap.alloc(nbytes, UncachedIpcHeap._HIP_DEVICE_MALLOC_FINEGRAINED)
+            if fine_grained
+            else UncachedIpcHeap.alloc_uncached(nbytes)
+        )
         # a view, not an owner: close() frees the memory under it
         self.bytes = torch.as_tensor(_DeviceBytes(self.local, nbytes), device=device)
         self.rank = rank
