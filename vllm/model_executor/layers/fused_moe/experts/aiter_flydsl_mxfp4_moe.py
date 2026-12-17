@@ -1,8 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""MXFP4 SiTU MoE via AITER's FlyDSL grouped GEMM (gfx1250). Routes through
-`aiter.fused_moe` with gate/up-interleaved w13; weights are preshuffled in
-`convert_weight_to_mxfp4_moe_kernel_format`.
+"""MXFP4 SiTU and SiLU MoE via AITER's FlyDSL grouped GEMM (gfx1250). Routes
+through `aiter.fused_moe` with gate/up-interleaved w13; weights are
+preshuffled in `convert_weight_to_mxfp4_moe_kernel_format`.
+
+SiLU is DeepSeek-V4.1's: its gfx1250 step kernel (`--monokernel`) reads these
+experts in place, so the regular path has to serve them in the same layout.
+It runs them with MXFP8 activations, as the step kernel does (AITER's default
+for MXFP4 weights is FP4 activations): prefill and decode then compute the
+same expert outputs, and check mode compares like with like.
 """
 
 import torch
@@ -94,7 +100,7 @@ class AiterFlydslMxfp4Experts(AiterExperts):
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
-        return activation == MoEActivation.SITU
+        return activation in (MoEActivation.SITU, MoEActivation.SILU)
 
     @staticmethod
     def is_supported_config(
@@ -104,7 +110,11 @@ class AiterFlydslMxfp4Experts(AiterExperts):
             cls, moe_config, weight_key, activation_key, activation_format
         )
         situv2 = rocm_aiter_ops.get_fused_moe_situv2_activation()
-        if is_supported and situv2 not in ("a8w4", "a4w4"):
+        if (
+            is_supported
+            and moe_config.activation == MoEActivation.SITU
+            and situv2 not in ("a8w4", "a4w4")
+        ):
             return False, (
                 "gfx1250 FlyDSL SiTU MoE only has a8w4 and a4w4 kernels; got "
                 f"VLLM_ROCM_USE_AITER_MOE_SITUV2={situv2}"
@@ -129,11 +139,14 @@ class AiterFlydslMxfp4Experts(AiterExperts):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         apply_router_weight_on_input: bool,
     ):
+        from aiter import dtypes as aiter_dtypes
         from aiter.ops.flydsl.moe_common import GateMode
 
-        activation_method = rocm_aiter_ops.get_aiter_activation_type("situ")
+        silu = activation == MoEActivation.SILU
+        name = "silu" if silu else "situ"
+        activation_method = rocm_aiter_ops.get_aiter_activation_type(name)
         if activation_method is None:
-            raise ValueError("AITER does not support activation: situ")
+            raise ValueError(f"AITER does not support activation: {name}")
         moe_config = self.moe_config
         quant_config = self.quant_config
         assert moe_config.hidden_dim_unpadded is not None
@@ -186,6 +199,7 @@ class AiterFlydslMxfp4Experts(AiterExperts):
             ),
             beta=moe_config.activation_situ_beta,
             linear_beta=moe_config.activation_situ_linear_beta,
+            q_dtype_a=aiter_dtypes.fp8 if silu else None,
         )
         # avoid redundant copy when output is a view of the result
         if (
