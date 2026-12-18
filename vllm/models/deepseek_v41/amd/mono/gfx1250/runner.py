@@ -79,11 +79,19 @@ ROTATION_ENV = "VLLM_DSV41_MONO_ROTATION"
 # the activations of the target's routed up / gate GEMM: "fp4" (ROCm/ATOM #4542's kernel as it is served) or "fp8"
 # (MXFP8, as vLLM's regular path and the #4540 kernel compute them)
 UG_ACT_ENV = "VLLM_DSV41_MONO_UG_ACT"
+# "1": the draft launch stamps its start and end, and the statistics line splits the time between two target launches
+# into what ran after the target launch (vLLM's sampler outputs and state update), the draft launch, and what ran after
+# it (the next step's inputs and the preparation launch). A measurement build: the draft launch's code differs.
+GAP_ENV = "VLLM_DSV41_MONO_GAP"
 # the host's way through the idle time before a step (the timeline's columns, ms since the previous step's draft launch
 # completed): the samplers took the outputs, the proposal took the drafts, the next batch reached the worker, its
 # attention metadata was being built, the model's forward was entered, the launch was issued
 HOST_MARKS = ("take", "drafts", "batch", "metadata", "forward", "issue")
 PREP, TARGET, DRAFT = 0, 1, 2  # the step's launchers, in stream order
+PREP_STATE = 3  # the preparation launch that reads vLLM's request states (`StepRunner(state_prep=True)`)
+ROUND_CHECKS = 2  # served steps on which that launch's values are held against vLLM's before it replaces them
+# the step buffers the kernel fills, not the preparation launch
+NOT_PREPARED = ("kvw", "kvw_d", "dgeom", "ctx_geom", "kmeta_d", "rpos_d", "ksel", "ksel_d", "knsel", "knsel_d")
 
 
 def xnack_codegen(arch: str, noretry: int | None, environ) -> bool:
@@ -223,18 +231,27 @@ class StepStats:
 
     def __init__(self, every: int = STATS_STEPS) -> None:
         self.every = every
-        self.last = 0
+        self.last = self.last_end = 0
         self.periods: list[float] = []
         self.targets: list[float] = []
+        self.gaps: list[tuple[float, float, float]] = []
         self.tokens = self.steps = 0
 
-    def add(self, start: int, target_ms: float, tokens: int) -> str | None:
+    def add(self, start: int, target_ms: float, tokens: int, end: int = 0, draft: tuple[int, int] | None = None) -> str | None:
         """One target launch: its start stamp (100 MHz ticks), GPU
         milliseconds and emitted tokens. Returns the line to log when
-        `every` steps are in, else None."""
-        if self.last and 0 < start - self.last < STATS_PERIOD_MS * 1e5:
+        `every` steps are in, else None.
+
+        `end` (the launch's last exit stamp) and `draft` (the start and end
+        stamps of the draft launch before it, a `GAP_ENV` build's) split the
+        time since the previous target launch's end into before the draft
+        launch, the draft launch and after it."""
+        in_period = self.last and 0 < start - self.last < STATS_PERIOD_MS * 1e5
+        if in_period:
             self.periods.append((start - self.last) / 1e5)
-        self.last = start
+            if draft is not None and 0 < self.last_end <= draft[0] <= draft[1] <= start:
+                self.gaps.append(((draft[0] - self.last_end) / 1e5, (draft[1] - draft[0]) / 1e5, (start - draft[1]) / 1e5))
+        self.last, self.last_end = start, end
         self.targets.append(target_ms)
         self.tokens += tokens
         self.steps += 1
@@ -246,7 +263,13 @@ class StepStats:
             f"{self.steps} steps: period {period:.3f} ms, target launch {float(np.median(self.targets)):.3f} ms, "
             f"{per_step:.2f} tokens a step" + (f", {per_step / period * 1e3:.0f} tokens/s" if period else "")
         )
-        self.periods, self.targets, self.tokens, self.steps = [], [], 0, 0
+        if self.gaps:
+            before, launch, after = (float(np.median([g[i] for g in self.gaps])) for i in range(3))
+            line += (
+                f"; between targets: {before:.3f} ms before the draft launch, draft launch {launch:.3f} ms, "
+                f"{after:.3f} ms after it ({len(self.gaps)} steps)"
+            )
+        self.periods, self.targets, self.gaps, self.tokens, self.steps = [], [], [], 0, 0
         return line
 
 
@@ -284,9 +307,14 @@ class StepRunner:
         kv_rec: "fp8" (`fp8_ds_mla` caches) or "fp4" (`nvfp4_ds_mla`).
         forced: `config.forced_acceptance` of the deployment, or None.
         noise_token_id: the DSpark noise token.
+        state_prep: also build the preparation launch that takes a step's
+            positions, tokens and lookback window from vLLM's request states
+            and writes vLLM's step tensors (`kernels/prep.py`, a state
+            build). It replaces the regular one once `round_ok`: its values
+            matched vLLM's on `ROUND_CHECKS` served steps (`_round_check`).
     """
 
-    def __init__(self, target, lm_head, draft, text_config, kv_rec, forced, noise_token_id) -> None:
+    def __init__(self, target, lm_head, draft, text_config, kv_rec, forced, noise_token_id, state_prep=False) -> None:
         from vllm.distributed.parallel_state import get_tp_group
         from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 
@@ -350,6 +378,11 @@ class StepRunner:
         if ug_act not in ("fp4", "fp8"):
             raise MonoUnsupported(f"{UG_ACT_ENV}={ug_act!r}: fp4 or fp8")
         self._ug_fp4 = ug_act == "fp4"
+        self._gap = os.environ.get(GAP_ENV, "0") == "1"
+        self._host_times: list[tuple] = []  # (a GAP_ENV build) the host's side of each step
+        self._stop_wait = 0.0
+        self._t_issued = 0.0  # (a GAP_ENV build) when the host had issued the last target launch
+        self._queued: list[float] = []  # the launches' start stamps less those times (seconds, an unknown clock offset)
         self._vote = RotationVote(self.rank)
         if isinstance(self._rotation, int):
             self._vote.rot = self._rotation
@@ -359,6 +392,16 @@ class StepRunner:
         self._stats = StepStats()
         # the verify's accepted drafts of the last step, in the page-locked copy of its outputs (slot 0's verdict)
         self._accepted = self.scratch["outh"][2 * SP.OUT_SLOT_BYTES : 2 * SP.OUT_SLOT_BYTES + 4].view(torch.int32)
+        # the step's outputs for vLLM (`verify_outputs`): output slot 0 of the device pair, the tokens [MAX_REQ][6] at
+        # word 0 and the verdict [3][MAX_REQ] past both slots' tokens; one is added to the accepted counts (verdict row 0)
+        if SP.OUT_SLOT_BYTES != D.MAX_REQ * ROWS_PER_REQ * 4 or SP.VER_SLOT_BYTES != 3 * D.MAX_REQ * 4:
+            raise MonoUnsupported("sampling layout: the output slot")
+        self._out_verdict = 2 * SP.OUT_SLOT_BYTES // 4
+        words = self._out_verdict + SP.VER_SLOT_BYTES // 4
+        self._out_words = self.scratch["outsl"][: words * 4].view(torch.int32)
+        self._out_plus = torch.zeros(words, dtype=torch.int64, device=self.device)
+        self._out_plus[self._out_verdict : self._out_verdict + D.MAX_REQ] = 1
+        self._out_slot_ok: bool | None = None  # checked at the first served step (`_check_out_slot`)
         self.tables = StepTables(
             self.K, target, lm_head, draft, text_config, self.scratch, self.recv, self.rank,
             group.device_group, kv_rec, Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16, noise_token_id,
@@ -366,7 +409,10 @@ class StepRunner:
         )
         self.sampling = SamplingRows(forced)
         # the preparation launch's pointers (`kernels/prep.py` keys), refilled when an address changes
-        self._prep_keys = self.K["prep"].keys(len(self.tables.caches["state"]))
+        self._state_prep = bool(state_prep)
+        self.round_ok = False
+        self._round_checks = 0
+        self._prep_keys = self.K["prep"].keys(len(self.tables.caches["state"]), self._state_prep)
         self._ptab = torch.zeros(len(self._prep_keys), dtype=torch.int64, device=self.device)
         self._prep_bound = None
         self._sources = source_digest("gfx1250/kernels")
@@ -381,12 +427,13 @@ class StepRunner:
         self._steps = 0
         t0 = time.perf_counter()
         self.launchers = self._build()
-        self._fast: list = [None, None, None]
+        self._fast: list = [None, None, None, None]
         logger.info(
             "gfx1250 step: built in %.1f s, %.1f MB scratch, %.1f MB receive, kv %s, routed up/gate activations %s%s%s (rank %d)",
             time.perf_counter() - t0, sum(t.numel() for t in self.scratch.values()) / 2**20,
             nbytes / 2**20, kv_rec, ug_act, "" if forced is None else f", forced acceptance {forced}",
-            "" if self._rotation is None else f", cluster rotation {self._rotation}", self.rank,
+            ("" if self._rotation is None else f", cluster rotation {self._rotation}")
+            + (", draft launch stamps (a measurement build)" if self._gap else ""), self.rank,
         )
 
     # ------------------------------------------------------------ builds
@@ -401,7 +448,7 @@ class StepRunner:
         M = self.K["step"]
         built = [
             M.build(ROWS_PER_REQ, self.rank, NL=NL, ndr=NDR, trd=D.DSPARK_W, part=part,
-                    sources=self._sources, kv_rec=self.kv_rec, ug_fp4=self._ug_fp4)
+                    sources=self._sources, kv_rec=self.kv_rec, ug_fp4=self._ug_fp4, draft_stamps=self._gap)
             for part in ("target", "draft")
         ]
         look, S = self.tables.lookup, self.scratch
@@ -411,16 +458,30 @@ class StepRunner:
             S["cnt"].numel() // 4, S["ss"].numel() // 4, S["mbest"].numel() // 8, self.sampling.pinned.numel(),
         )
         launchers = (prep, *(b[0] for b in built))
+        if self._state_prep:
+            try:  # (a failure here leaves the regular preparation launch: alike on every rank, the same source)
+                state = self.K["prep"].build(
+                    ROWS_PER_REQ, ROWS_PER_REQ - 1, buffers.T_MAX, len(self.tables.caches["state"]), NGRAM,
+                    look["depth"], look["pad_id"], look["dead_token"],
+                    S["cnt"].numel() // 4, S["ss"].numel() // 4, S["mbest"].numel() // 8, self.sampling.pinned.numel(),
+                    state=True,
+                )
+                with compile_only():
+                    state(self._ptab.data_ptr(), ROWS_PER_REQ, 1, stream=torch.cuda.current_stream())
+                launchers = (*launchers, state)
+            except Exception as err:
+                self._state_prep = False
+                logger.warning("gfx1250 step: no state preparation launch (%s: %s)", type(err).__name__, err)
         why = None
         try:
             with compile_only():
                 prep(self._ptab.data_ptr(), ROWS_PER_REQ, 1, stream=torch.cuda.current_stream())
-                for launch in launchers[1:]:
+                for launch in launchers[1:3]:
                     launch(*self._launch_args(), stream=torch.cuda.current_stream())
             props = torch.cuda.get_device_properties(self.device)
             binaries = [
                 (elf, entry_symbol(elf), D.CTAS, info["BLOCK"], info["SMEM"], D.CL)
-                for launch, (_, info) in zip(launchers[1:], built)
+                for launch, (_, info) in zip(launchers[1:3], built)
                 for elf in launcher_code_objects(launch)
             ]
             why = admission_refusal(
@@ -484,7 +545,10 @@ class StepRunner:
         """Raises `StepTimeout` when the previous target launch ran out a
         wait: its STOP area and stamps were copied behind it. Returns that
         launch's GPU milliseconds by its stamps (0.0: none owed)."""
+        t_stop = time.perf_counter() if self._gap else 0.0
         self._stop_ready.synchronize()
+        if self._gap:
+            self._stop_wait = time.perf_counter() - t_stop
         words = self._stop_host.tolist()
         if words[0]:
             sites = {r: w - 1 for r, w in enumerate(words[4 : 4 + TP]) if w}
@@ -498,22 +562,51 @@ class StepRunner:
         self._owed = False
         t0, e0, e1 = self._stamps
         stamps = self._stamps_host.numpy()
-        ms = step_ms(int(stamps[0]), stamps[e0 - t0 : e1 - t0])
+        exits = stamps[e0 - t0 : e1 - t0]
+        ms = step_ms(int(stamps[0]), exits)
         if ms > STEP_MS_LIMIT:
             self._report_failure(self._stop_host.tolist())
             raise StepTimeout(
                 f"gfx1250 step: a step took {ms:.0f} ms on the GPU (a device wait ran out, rank {self.rank}); "
                 "its outputs are invalid"
             )
-        line = self._stats.add(int(stamps[0]), ms, int(self._accepted[0]) + 1)
-        if line is not None and self.rank == 0:
+        # (a GAP_ENV build) tcom's two words past the start stamp: the start and end of the draft launch before this target
+        draft = (int(stamps[1]), int(stamps[2])) if self._gap else None
+        if self._gap and self._t_issued:  # this launch's start on the device clock, less when the host had issued it
+            self._queued.append(int(stamps[0]) * 1e-8 - self._t_issued)
+        line = self._stats.add(int(stamps[0]), ms, int(self._accepted[0]) + 1, int(exits.max()), draft)
+        if line is not None and self._gap:  # (measurement) every rank, with the host's side of the step
+            waits = np.array(self._host_times) if self._host_times else np.zeros((1, 6))
+            self._host_times = []
+            late = float((waits[:, 0] < 0.005).mean())
+            med = [float(np.median(waits[:, i])) for i in range(6)]
+            line += (
+                f"; host: waited {med[0]:.3f} ms for the previous target launch "
+                f"(no wait on {late:.0%} of steps), {med[1]:.3f} ms for its STOP copy, "
+                f"issued {med[2]:.3f} ms after it (p90 {float(np.percentile(waits[:, 2], 90)):.3f}): sampling rows "
+                f"{med[3]:.3f}, tables and checks {med[4]:.3f}, launch {med[5]:.3f}"
+            )
+            if len(self._queued) > 8:
+                # How long an issued launch then sat behind the device's queue: the stamps are the device's clock and
+                # the issue times the host's, so only their spread over these steps is known -- the least of them is
+                # a launch that started as soon as it was issued (the host was the late one).
+                q = (np.array(self._queued) - min(self._queued)) * 1e3
+                line += (
+                    f"; issued launches waited {float(np.median(q)):.3f} ms on the device (p10 "
+                    f"{float(np.percentile(q, 10)):.3f}), under 0.010 ms on {float((q < 0.010).mean()):.0%} of steps"
+                )
+            self._queued = []
+            line += f" (rank {self.rank})"
+            logger.info("gfx1250 step: %s", line)
+        elif line is not None and self.rank == 0:
             logger.info("gfx1250 step: %s", line)
         return ms
 
-    def _bind_prep(self, input_ids, positions, table_rows, state_tables, lookback) -> tuple:
+    def _bind_prep(self, input_ids, positions, table_rows, state_tables, lookback, state=None) -> tuple:
         """Points the preparation launch at this step's tensors; returns their
         addresses and strides (the key of the step's CUDA graph: a replay
-        reads the same addresses)."""
+        reads the same addresses). state: vLLM's request states for the state
+        preparation launch (`step`), or None."""
         if (
             input_ids.dtype != torch.int32 or positions.dtype != torch.int64 or table_rows.dtype != torch.int32
             or lookback.dtype != torch.int32 or lookback.ndim != 2 or lookback.stride(1) != 1
@@ -532,9 +625,23 @@ class StepRunner:
         key = (
             input_ids.data_ptr(), positions.data_ptr(), table_rows.data_ptr(), lookback.data_ptr(),
             lookback.stride(0), tuple(sorted(rings.items())),
+            None if state is None else tuple(t.data_ptr() for t in state),
         )
         if key == self._prep_bound:
             return key
+        from_state: dict = {}
+        if state is not None:
+            idx, computed, last, drafts, history, seq_lens = state
+            if (
+                idx.dtype != torch.int64 or computed.dtype != torch.int32 or last.dtype != torch.int64
+                or drafts.dtype != torch.int64 or history.dtype != torch.int32 or seq_lens.dtype != torch.int32
+                or last.ndim != 2 or last.stride(0) != 1 or drafts.ndim != 2 or drafts.shape[1] != D.DSPARK_W
+                or drafts.stride(1) != 1 or history.ndim != 2 or history.stride(1) != 1
+                or history.shape[0] * history.stride(0) >= 1 << 31 or drafts.shape[0] * drafts.stride(0) >= 1 << 31
+                or not (idx.is_contiguous() and computed.is_contiguous() and seq_lens.is_contiguous())
+            ):
+                raise MonoUnsupported("the request states' layout (the state preparation launch)")
+            from_state = {"idx": idx, "nct": computed, "last": last, "drf": drafts, "atok": history, "seql": seq_lens}
         if list(state_tables) != list(self.tables.caches["state"]):
             raise MonoUnsupported(f"state block tables of layers {list(state_tables)}")
         S, C = self.tables.step, self.scratch
@@ -548,14 +655,70 @@ class StepRunner:
             **{f"slots{n}": S[f"slots{layer}"] for n, layer in enumerate(state_tables)},
         }
         values = {"lstr": lookback.stride(0), **rings}
+        if self._state_prep:  # (the state launch's pointers: zero for a step that does not take it)
+            values.update({k: 0 for k in self.K["prep"].STATE_KEYS})
+            if state is not None:
+                at.update(from_state)
+                for k in from_state:
+                    del values[k]
+                values.update(dstr=from_state["drf"].stride(0), astr=from_state["atok"].stride(0))
         words = [values[k] if k in values else at[k].data_ptr() for k in self._prep_keys]
         self._ptab.copy_(torch.tensor(words, dtype=torch.int64))
         self._prep_bound = key
         return key
 
-    def _prepare(self, rows: int) -> None:
-        """The preparation launch of a step of `rows` rows, on the current stream."""
-        self._launch(PREP, (self._ptab.data_ptr(), rows, rows // ROWS_PER_REQ, torch.cuda.current_stream()))
+    def _prepare(self, rows: int, from_state: bool = False) -> None:
+        """The preparation launch of a step of `rows` rows, on the current
+        stream (from_state: the one that reads vLLM's request states)."""
+        self._launch(
+            PREP_STATE if from_state else PREP,
+            (self._ptab.data_ptr(), rows, rows // ROWS_PER_REQ, torch.cuda.current_stream()),
+        )
+
+    def _round_check(self, rows: int, input_ids, positions, lookback, seq_lens) -> None:
+        """One of the first `ROUND_CHECKS` served steps of a runner with a
+        state preparation launch: that launch's values against vLLM's.
+
+        vLLM's launches filled the step's positions, input ids, sequence
+        lengths and lookback window; they are set aside and overwritten, the
+        state launch fills them and the step buffers from the request states,
+        and both are compared with vLLM's values and with the step buffers
+        the regular preparation launch derives from them. vLLM's values are
+        put back either way: this step runs on them. Equal on `ROUND_CHECKS`
+        steps: `round_ok`. Any difference: the state launch is not used."""
+        req = rows // ROWS_PER_REQ
+        S = self.tables.step
+        names = [k for k in S if k not in NOT_PREPARED]
+        mine = {"positions": positions[:rows], "input ids": input_ids[:rows], "sequence lengths": seq_lens[:req],
+                "lookback window": lookback[:req]}
+        theirs = {k: v.clone() for k, v in mine.items()}
+        for v in mine.values():
+            v.fill_(-7)
+        self._prepare(rows, from_state=True)
+        torch.cuda.synchronize()
+        got = {k: v.clone() for k, v in mine.items()} | {k: S[k].clone() for k in names}
+        for k, v in mine.items():
+            v.copy_(theirs[k])
+        self._prepare(rows)
+        torch.cuda.synchronize()
+        want = theirs | {k: S[k] for k in names}
+        bad = [k for k in got if not torch.equal(got[k].view(torch.uint8), want[k].reshape(got[k].shape).view(torch.uint8))]
+        if bad:
+            self._state_prep = False
+            k = bad[0]
+            logger.warning(
+                "gfx1250 step: the state preparation launch differs from vLLM's values in %s (rank %d; %s: %s against "
+                "%s); not used", bad, self.rank, k, got[k].flatten()[:12].tolist(), want[k].flatten()[:12].tolist(),
+            )
+            return
+        self._round_checks += 1
+        if self._round_checks >= ROUND_CHECKS:
+            self.round_ok = True
+            logger.info(
+                "gfx1250 step: the state preparation launch matched vLLM's values on %d steps; it fills the served "
+                "steps' positions, input ids, sequence lengths and lookback window from now on (rank %d)",
+                self._round_checks, self.rank,
+            )
 
     def check_inputs(self, input_ids, positions, table_rows, state_tables, lookback) -> list[str]:
         """Check mode: the step buffers the preparation launch wrote against
@@ -563,7 +726,7 @@ class StepRunner:
         Returns the names of those that differ."""
         self._bind_prep(input_ids, positions, table_rows, state_tables, lookback)
         S, look = self.tables.step, self.tables.lookup
-        names = [k for k in S if k not in ("kvw", "kvw_d", "dgeom", "ctx_geom", "kmeta_d", "rpos_d", "ksel", "ksel_d", "knsel", "knsel_d")]
+        names = [k for k in S if k not in NOT_PREPARED]
         held = {"cnt": self.scratch["cnt"], "ss": self.scratch["ss"], "mbest": self.scratch["mbest"]}
         self._prepare(input_ids.numel())
         torch.cuda.synchronize()
@@ -579,6 +742,7 @@ class StepRunner:
     def step(
         self, input_ids, positions, table_rows, window_tables, compressed_tables, state_tables,
         lookback, req_ids, temperatures, top_ps, seeds=None, draft_temperatures=None, marks: dict | None = None,
+        state: tuple | None = None, state_only: bool = False,
     ) -> None:
         """One step's preparation and target launches, on the current stream;
         its draft launch is held for `launch_draft`.
@@ -596,6 +760,13 @@ class StepRunner:
                 requests' sampling (`SamplingRows.fill`).
             marks: the caller's host times (`HOST_MARKS`, `time.perf_counter`)
                 on the way to this step, for the timeline.
+            state: vLLM's request states for the state preparation launch
+                (the batch's index map, the computed tokens, last sampled
+                tokens, draft tokens and token history, and vLLM's sequence
+                lengths), or None.
+            state_only: vLLM left the step's positions, input ids, sequence
+                lengths and lookback window to that launch: refused
+                (`MonoUnsupported`) when it cannot run.
 
         The preparation and target launches read fixed addresses only: the
         second step with the same addresses captures them as a CUDA graph,
@@ -605,15 +776,26 @@ class StepRunner:
         if rows != len(req_ids) * ROWS_PER_REQ or rows != ROWS_PER_REQ:
             raise MonoUnsupported(f"{rows} rows for {len(req_ids)} requests")
         self.launch_draft()  # a previous step's draft no proposal issued: before this target, in stream order
+        t_arrive = time.perf_counter() if self._gap else 0.0
         self.verify_ready.synchronize()  # the pinned sampling rows the previous launch read are free
+        t_wake = time.perf_counter() if self._gap else 0.0
         self._last_step = (positions, req_ids)
         timed = self._timeline is not None
         if timed:
             torch.cuda.synchronize()
             t_issue = time.perf_counter()
         self.sampling.fill(req_ids, temperatures, top_ps, seeds, draft_temperatures=draft_temperatures)
+        t_fill = time.perf_counter() if self._gap else 0.0
         self.tables.bind_step(window_tables, compressed_tables)
-        key = (self._bind_prep(input_ids, positions, table_rows, state_tables, lookback), self.tables._tables_key)
+        if not self._state_prep:
+            state = None
+        from_state = state is not None and self.round_ok
+        if state_only and not from_state:
+            raise MonoUnsupported("the step's inputs were left to the state preparation launch, which is not in use")
+        key = (
+            self._bind_prep(input_ids, positions, table_rows, state_tables, lookback, state),
+            self.tables._tables_key, from_state,
+        )
         # The previous launch's STOP area: its copy queues behind that step's draft launch for GPU room, so this
         # step's host preparation, which needs none of it, runs first.
         self._check_previous()
@@ -625,13 +807,18 @@ class StepRunner:
                 if vote.left > 0:
                     vote.add(self._lite_host.numpy())
 
+        if state is not None and not self.round_ok:
+            self._round_check(rows, input_ids, positions, lookback, state[5])
+        t_ready = time.perf_counter() if self._gap else 0.0
+
         def first() -> None:
-            self._prepare(rows)
+            self._prepare(rows, from_state)
             self._launch(TARGET, (*self._launch_args(), torch.cuda.current_stream()))
 
+        prep = PREP_STATE if from_state else PREP
         if self._graph is not None and self._graph[0] == key:
             self._graph[1][vote.rot].replay()
-        elif self._seen == key and self._fast[PREP] is not None and self._fast[TARGET] is not None:
+        elif self._seen == key and self._fast[prep] is not None and self._fast[TARGET] is not None:
             # the same addresses as the previous eager step: capture, then replay. A key change (vLLM rebuilt a
             # table) captures again. Voting: a graph a rotation (the launch's argument is baked into it), every one
             # now, so a later vote replays one that exists.
@@ -649,6 +836,12 @@ class StepRunner:
             self._seen = key
             first()
         self._ev_target.record()  # the verdict is ready here; the draft launch follows on the same stream
+        if self._gap:  # (measurement) the host's wait for the previous target launch, then its time to issue this one
+            self._t_issued = time.perf_counter()
+            self._host_times.append((
+                (t_wake - t_arrive) * 1e3, self._stop_wait * 1e3, (self._t_issued - t_wake) * 1e3,
+                (t_fill - t_wake) * 1e3, (t_ready - t_fill) * 1e3, (self._t_issued - t_ready) * 1e3,
+            ))
         if timed:
             self._ev_target.synchronize()
             t_target = time.perf_counter()
@@ -674,19 +867,31 @@ class StepRunner:
             )
 
     def verify_outputs(self, requests: int):
-        """`(tokens [requests, 6] int32, -1 past the emitted ones; verdict
-        [3, requests] int32: accepted drafts, rejected drafts, anchor row)` of
-        the last target launch, copied out of the scratch the next launch
-        rewrites: on a side stream right behind the target launch, so the
-        caller's wait for them overlaps the draft launch."""
+        """`(tokens [requests, 6] int64, -1 past the emitted ones; emitted
+        tokens [requests] int64: the accepted drafts and the bonus token;
+        rejected drafts [requests] int64)` of the last target launch, as
+        vLLM's `SamplerOutput` holds them.
+
+        One launch: the kernel's output slot (`sample.OUT_SLOT_BYTES`: the
+        tokens, then the verdict) widened to int64 into a new tensor, with one
+        added to the accepted counts; the three results are views of it. On a
+        side stream right behind the target launch, so the caller's wait for
+        them overlaps the draft launch. (Each small launch between two target
+        launches costs the step ~3-5 us: these were five.)"""
         cur = torch.cuda.current_stream()
         with torch.cuda.stream(self.output_stream):
             self.output_stream.wait_event(self._ev_target)
-            out = (
-                self.scratch["outtok"].view(torch.int32)[: D.MAX_REQ * ROWS_PER_REQ]
-                .view(D.MAX_REQ, ROWS_PER_REQ)[:requests].clone()
-            )
-            verdict = self.scratch["verdict"].view(torch.int32)[: 3 * D.MAX_REQ].view(3, D.MAX_REQ)[:, :requests].clone()
+            wide = None
+            if self._out_slot_ok is not False:
+                wide = torch.add(self._out_words, self._out_plus)  # int32 + int64 -> a new int64 tensor
+                if self._out_slot_ok is None and not self._check_out_slot(wide):
+                    wide = None
+            if wide is None:  # the launch's own outputs, copied and widened (five launches)
+                v0, n = self._out_verdict, D.MAX_REQ * ROWS_PER_REQ
+                wide = torch.zeros_like(self._out_plus)
+                wide[:n] = self.scratch["outtok"].view(torch.int32)[:n]
+                wide[v0:] = self.scratch["verdict"].view(torch.int32)[: 3 * D.MAX_REQ]
+                wide += self._out_plus
             self.verify_ready.record()
             # the launch's STOP area and stamps, read at the next step (`_check_previous`)
             self._stop_host.copy_(self._stop, non_blocking=True)
@@ -697,16 +902,39 @@ class StepRunner:
                 self._lite_owed = True
             self._stop_ready.record()
             self._owed = True
-        out.record_stream(cur)
-        verdict.record_stream(cur)
+        wide.record_stream(cur)
         cur.wait_event(self.verify_ready)
-        return out, verdict
+        v0 = self._out_verdict
+        out = wide[: D.MAX_REQ * ROWS_PER_REQ].view(D.MAX_REQ, ROWS_PER_REQ)[:requests]
+        return out, wide[v0 : v0 + requests], wide[v0 + D.MAX_REQ : v0 + D.MAX_REQ + requests]
+
+    def _check_out_slot(self, wide: torch.Tensor) -> bool:
+        """Once, at the first served step: whether the output slot
+        `verify_outputs` reads holds what the launch wrote to its `outtok` /
+        `verdict` scratch (request 0's tokens and verdict). When it does not,
+        the outputs are copied from that scratch from then on."""
+        v0 = self._out_verdict
+        tokens = self.scratch["outtok"].view(torch.int32)[:ROWS_PER_REQ].to(torch.int64)
+        verdict = self.scratch["verdict"].view(torch.int32)[: 3 * D.MAX_REQ : D.MAX_REQ].to(torch.int64)
+        verdict[0] += 1
+        self._out_slot_ok = bool(torch.equal(wide[:ROWS_PER_REQ], tokens) and torch.equal(wide[v0::D.MAX_REQ], verdict))
+        if self._out_slot_ok:
+            logger.info("gfx1250 step: the output slot holds the launch's outputs (rank %d)", self.rank)
+        else:
+            logger.warning(
+                "gfx1250 step: the output slot differs from the launch's outputs (rank %d): %s %s against %s %s; "
+                "copying the outputs instead", self.rank, wide[:ROWS_PER_REQ].tolist(), wide[v0::D.MAX_REQ].tolist(),
+                tokens.tolist(), verdict.tolist(),
+            )
+        return self._out_slot_ok
 
     def draft_ids(self, requests: int) -> torch.Tensor:
-        """The next step's drafts `[requests, 5]` int64 (the kernel's Markov
-        block sampling)."""
+        """The next step's drafts `[requests, 5]` int32 (the kernel's Markov
+        block sampling): a view of the scratch the next draft launch
+        rewrites, for the caller to copy (its copy widens them: no launch
+        here)."""
         ids = self.scratch["mids"].view(torch.int32)[: D.MAX_REQ * D.DSPARK_W]
-        return ids.view(D.MAX_REQ, D.DSPARK_W)[:requests].to(torch.int64)
+        return ids.view(D.MAX_REQ, D.DSPARK_W)[:requests]
 
     def hidden(self, rows: int) -> torch.Tensor:
         """The target's final hidden states `[rows, hidden]` bf16 of the last

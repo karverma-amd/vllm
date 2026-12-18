@@ -401,6 +401,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # For transferring state from execute_model to subsequent sample_tokens call.
         self.execute_model_state: ExecuteModelState | None = None
+        # A batch the model serves itself (`ModelState.step_runs_eagerly`):
+        # the step's input batch, and the small uploads kept from one such
+        # step to the next (`_step_upload`).
+        self._model_step_batch: InputBatch | None = None
+        self._step_uploads: dict[str, tuple[Any, torch.Tensor]] = {}
+        self._step_query_start_loc: bytes | None = None
+        self._step_expanded: tuple | None = None
+        # (the block-table version, the index map, the padded request count,
+        # the gathered tables) of the last such batch whose tables were
+        # gathered (`ModelState.step_reuses_tables`)
+        self._step_tables: tuple | None = None
+        # the batch whose positions, sequence lengths and input ids were left
+        # for the model to fill (`ModelState.step_fills_inputs`), and the
+        # logits indices kept for such batches
+        self._step_inputs_left: InputBatch | None = None
+        self._step_logits_indices: tuple | None = None
 
         # Expert parallelism load balancer.
         self.eplb = EPLBController(self.parallel_config, self.device)
@@ -1575,7 +1591,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         batch_req_state: "BatchReqState",
         batch_desc: BatchExecutionDescriptor,
         num_active_loras: int,
+        step_taken: bool = False,
     ) -> InputBatch:
+        # step_taken: a batch the model serves itself, one decode step after
+        # another of the same requests. Its small host arrays are the same
+        # every step: they are uploaded when they change (`_step_upload`),
+        # not every step (each upload or kernel issued between two steps
+        # runs between them on the device).
         num_tokens = batch_req_state.num_tokens
         num_tokens_after_padding = max(num_tokens, batch_desc.num_tokens)
         assert num_tokens > 0
@@ -1587,9 +1609,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         req_ids = batch_req_state.req_ids
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
-        idx_mapping = async_tensor_h2d(
-            idx_mapping_np, device=self.device, dtype=torch.int64
-        )
+        if step_taken:
+            idx_mapping = self._step_upload("idx_mapping", idx_mapping_np, torch.int64)
+        else:
+            idx_mapping = async_tensor_h2d(
+                idx_mapping_np, device=self.device, dtype=torch.int64
+            )
         num_reqs = len(req_ids)
 
         # Get the number of draft tokens for each request.
@@ -1622,7 +1647,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cu_num_logits_np = np.empty(num_reqs + 1, dtype=np.int32)
             cu_num_logits_np[0] = 0
             np.cumsum(num_logits, out=cu_num_logits_np[1:])
-            cu_num_logits = async_tensor_h2d(cu_num_logits_np, device=self.device)
+            if step_taken:
+                cu_num_logits = self._step_upload("cu_num_logits", cu_num_logits_np)
+            else:
+                cu_num_logits = async_tensor_h2d(
+                    cu_num_logits_np, device=self.device
+                )
 
         # The general branch also serves a no-draft batch with k != 1, and
         # compact_batch's budget is only primed when drafts are scheduled.
@@ -1651,7 +1681,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Some attention backends like FA3 require query_start_loc to be non-decreasing.
         query_start_loc_np[num_reqs + 1 :] = num_tokens
         query_start_loc = self.input_buffers.query_start_loc
-        async_tensor_h2d(query_start_loc_np, out=query_start_loc)
+        # The buffer still holds a taken step's upload when no other batch
+        # ran in between.
+        uploaded = None
+        if step_taken and adaptive_verification is None:
+            uploaded = query_start_loc_np.tobytes()
+        if uploaded is None or uploaded != self._step_query_start_loc:
+            async_tensor_h2d(query_start_loc_np, out=query_start_loc)
+        self._step_query_start_loc = uploaded
         if adaptive_verification is not None:
             (
                 cu_num_logits,
@@ -1661,9 +1698,25 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ) = adaptive_verification.reallocate_drafts(idx_mapping)
             total_num_logits = num_reqs * num_bonus_tokens + total_num_draft_tokens
         if num_draft_tokens_per_req is not None:
-            expanded_idx_mapping, expanded_local_pos = expand_idx_mapping(
-                idx_mapping, total_num_logits, cu_num_logits, self.decode_query_len
-            )
+            kept = self._step_expanded if step_taken else None
+            if (
+                kept is not None
+                and kept[0] is idx_mapping
+                and kept[1] is cu_num_logits
+                and kept[2] == total_num_logits
+            ):
+                # the same (kept) uploads: the same expansion
+                expanded_idx_mapping, expanded_local_pos = kept[3]
+            else:
+                expanded_idx_mapping, expanded_local_pos = expand_idx_mapping(
+                    idx_mapping, total_num_logits, cu_num_logits, self.decode_query_len
+                )
+                self._step_expanded = (
+                    idx_mapping,
+                    cu_num_logits,
+                    total_num_logits,
+                    (expanded_idx_mapping, expanded_local_pos),
+                )
         query_start_loc_np = query_start_loc_np[: num_reqs_padded + 1]
         query_start_loc = query_start_loc[: num_reqs_padded + 1]
 
@@ -1679,30 +1732,57 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.req_states.num_computed_tokens.gpu,
             )
 
-        # Prepare positions and seq_lens.
-        prepare_pos_seq_lens(
-            idx_mapping,
-            query_start_loc,
-            self.req_states.num_computed_tokens.gpu,
-            self.input_buffers.positions,
-            self.input_buffers.seq_lens,
+        # A decode batch the model serves itself and fills itself
+        # (`ModelState.step_fills_inputs`): the positions, sequence lengths
+        # and input ids are left to it, and the logits indices are those of
+        # the previous such batch of the same shape (`_refresh_step_inputs`
+        # fills them here after all for a path that reads them).
+        kept = self._step_logits_indices
+        left = (
+            step_taken
+            and uploaded is not None
+            and not batch_req_state.has_prefill
+            and self.pcp_manager is None
+            and kept is not None
+            and kept[0] is cu_num_logits
+            and kept[1] == uploaded
+            and kept[2] == total_num_logits
+            and self.model_state.step_fills_inputs()
         )
+        if not left:
+            # Prepare positions and seq_lens.
+            prepare_pos_seq_lens(
+                idx_mapping,
+                query_start_loc,
+                self.req_states.num_computed_tokens.gpu,
+                self.input_buffers.positions,
+                self.input_buffers.seq_lens,
+            )
         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
 
-        # Some input token ids are directly read from the last sampled tokens
-        # and draft tokens. Also, get the logits indices to sample tokens from.
-        logits_indices = combine_sampled_and_draft_tokens(
-            self.input_buffers.input_ids,
-            idx_mapping,
-            self.req_states.last_sampled_tokens,
-            query_start_loc,
-            seq_lens,
-            self.req_states.prefill_len.gpu,
-            self.req_states.draft_tokens,
-            cu_num_logits,
-            total_num_logits,
-            self.model_state.num_new_sampled_tokens_per_step,
-        )
+        if left:
+            assert kept is not None
+            logits_indices = kept[3]
+        else:
+            # Some input token ids are directly read from the last sampled tokens
+            # and draft tokens. Also, get the logits indices to sample tokens from.
+            logits_indices = combine_sampled_and_draft_tokens(
+                self.input_buffers.input_ids,
+                idx_mapping,
+                self.req_states.last_sampled_tokens,
+                query_start_loc,
+                seq_lens,
+                self.req_states.prefill_len.gpu,
+                self.req_states.draft_tokens,
+                cu_num_logits,
+                total_num_logits,
+                self.model_state.num_new_sampled_tokens_per_step,
+            )
+            self._step_logits_indices = (
+                (cu_num_logits, uploaded, total_num_logits, logits_indices)
+                if step_taken and uploaded is not None
+                else None
+            )
 
         fast_prefill = None
         if self.fast_prefill is not None:
@@ -1777,29 +1857,129 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         if self.pcp_manager is not None:
             input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
+        self._step_inputs_left = input_batch if left else None
+        self.model_state.step_inputs_left = left
         return input_batch
 
+    def _step_upload(
+        self, name: str, values: np.ndarray, dtype: torch.dtype | None = None
+    ) -> torch.Tensor:
+        """`values` on the device for a batch the model serves itself: the
+        previous upload under `name` when the values are the same. The
+        batch's consumers only read it."""
+        key = (values.dtype.str, values.shape, values.tobytes())
+        kept = self._step_uploads.get(name)
+        if kept is not None and kept[0] == key:
+            return kept[1]
+        uploaded = async_tensor_h2d(values, device=self.device, dtype=dtype)
+        self._step_uploads[name] = (key, uploaded)
+        return uploaded
+
     def prepare_attn(
-        self, input_batch: InputBatch
+        self, input_batch: InputBatch, step_taken: bool = False
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
         if self.pcp_manager is not None:
             return self.pcp_manager.prepare_attn(input_batch)
 
-        # Block tables: num_kv_cache_groups x [num_reqs_padded, max_num_blocks].
-        block_tables = self.block_tables.gather_block_tables(
+        tables = self.block_tables
+        reuse = step_taken and self.model_state.step_reuses_tables()
+        filled = self._step_inputs_left is input_batch
+        kept = self._step_tables
+        if (
+            reuse
+            and kept is not None
+            and kept[0] == tables.version
+            and kept[1] is input_batch.idx_mapping
+            and kept[2] == input_batch.num_reqs_after_padding
+        ):
+            # No block table changed since the previous such step gathered
+            # them for these requests: the same tables (the same tuple).
+            block_tables = kept[3]
+        else:
+            # Block tables: num_kv_cache_groups x [num_reqs_padded, max_num_blocks].
+            block_tables = tables.gather_block_tables(
+                input_batch.idx_mapping,
+                num_reqs_padded=input_batch.num_reqs_after_padding,
+                num_computed_tokens=self.req_states.num_computed_tokens.gpu,
+            )
+            self._step_tables = (
+                (
+                    tables.version,
+                    input_batch.idx_mapping,
+                    input_batch.num_reqs_after_padding,
+                    block_tables,
+                )
+                if reuse
+                else None
+            )
+        if reuse or filled:
+            # Nothing reads the batch's slot mappings (and its positions may
+            # not be filled yet): the buffer as it is.
+            slot_mappings = tables.slot_mappings[
+                :, : input_batch.num_tokens_after_padding
+            ]
+            self.model_state.step_refresh = lambda: self._refresh_step_inputs(
+                input_batch
+            )
+        else:
+            # Slot mappings: [num_kv_cache_groups, num_tokens_padded].
+            # Kernel pads beyond num_tokens with PAD_SLOT_ID.
+            slot_mappings = tables.compute_slot_mappings(
+                input_batch.idx_mapping,
+                input_batch.query_start_loc,
+                input_batch.positions,
+                num_tokens_padded=input_batch.num_tokens_after_padding,
+            )
+            self.model_state.step_refresh = None
+        return block_tables, slot_mappings
+
+    def _refresh_step_inputs(self, input_batch: InputBatch) -> None:
+        """Everything `prepare_inputs` / `prepare_attn` left as the previous
+        step had it for a batch the model serves itself (`ModelState.
+        step_refresh`), in place: the positions, sequence lengths and input
+        ids, the block tables (with their sliding-window masking), the slot
+        mappings."""
+        left = self._step_inputs_left is input_batch
+        self._step_inputs_left = None
+        self._step_tables = None
+        self.model_state.step_refresh = None
+        self.model_state.step_inputs_left = False
+        if left:
+            self._fill_decode_inputs(input_batch)
+        self.block_tables.gather_block_tables(
             input_batch.idx_mapping,
             num_reqs_padded=input_batch.num_reqs_after_padding,
             num_computed_tokens=self.req_states.num_computed_tokens.gpu,
         )
-        # Slot mappings: [num_kv_cache_groups, num_tokens_padded].
-        # Kernel pads beyond num_tokens with PAD_SLOT_ID.
-        slot_mappings = self.block_tables.compute_slot_mappings(
+        self.block_tables.compute_slot_mappings(
             input_batch.idx_mapping,
             input_batch.query_start_loc,
             input_batch.positions,
             num_tokens_padded=input_batch.num_tokens_after_padding,
         )
-        return block_tables, slot_mappings
+
+    def _fill_decode_inputs(self, input_batch: InputBatch) -> torch.Tensor:
+        """The positions, sequence lengths and input ids of a decode batch
+        from the request states; returns its logits indices."""
+        prepare_pos_seq_lens(
+            input_batch.idx_mapping,
+            input_batch.query_start_loc,
+            self.req_states.num_computed_tokens.gpu,
+            self.input_buffers.positions,
+            self.input_buffers.seq_lens,
+        )
+        return combine_sampled_and_draft_tokens(
+            self.input_buffers.input_ids,
+            input_batch.idx_mapping,
+            self.req_states.last_sampled_tokens,
+            input_batch.query_start_loc,
+            input_batch.seq_lens,
+            self.req_states.prefill_len.gpu,
+            self.req_states.draft_tokens,
+            input_batch.cu_num_logits,
+            input_batch.logits_indices.shape[0],
+            self.model_state.num_new_sampled_tokens_per_step,
+        )
 
     def prepare_dummy_attn(
         self, input_batch: InputBatch, valid_state_slots: bool = False
@@ -1845,10 +2025,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
             logits = logits[:, : self.vocab_size]
         else:
-            sample_hidden_states = self.model_state.select_sample_hidden_states(
-                hidden_states, input_batch
-            )
-            logits = self.model_state.compute_sample_logits(sample_hidden_states)
+            logits = self.model_state.sample_logits(hidden_states, input_batch)
 
         if self.masked_token_ids is not None:
             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
@@ -2025,6 +2202,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
+        # A batch the model serves itself (`ModelState.step_runs_eagerly`).
+        step_taken = (
+            not (is_profile or skip_compiled)
+            and batch_req_state is not None
+            and self.model_state.step_runs_eagerly(batch_req_state)
+        )
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -2033,12 +2216,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.dp_size,
             self.dp_rank,
             max_query_len=max_query_len,
-            need_eager=is_profile
-            or skip_compiled
-            or (
-                batch_req_state is not None
-                and self.model_state.step_runs_eagerly(batch_req_state)
-            ),
+            need_eager=is_profile or skip_compiled or step_taken,
             num_active_loras=num_active_loras,
             parallel_config=self.parallel_config,
             allow_ubatching=(
@@ -2072,9 +2250,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     batch_desc, num_toks, batch_req_state.decode_graph_eligible
                 )
             input_batch = self.prepare_inputs(
-                scheduler_output, batch_req_state, batch_desc, num_active_loras
+                scheduler_output,
+                batch_req_state,
+                batch_desc,
+                num_active_loras,
+                step_taken=step_taken,
             )
-            block_tables, slot_mappings = self.prepare_attn(input_batch)
+            self._model_step_batch = input_batch if step_taken else None
+            block_tables, slot_mappings = self.prepare_attn(input_batch, step_taken)
             # Mamba prefix-cache pre-copy: migrate recurrent state across block
             # boundaries before the forward. Runs only on real batches, and
             # before model_state.prepare_attn gathers num_accepted_tokens so the
@@ -2096,6 +2279,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
                 self._set_active_loras(*lora_inputs)
         else:
+            self._model_step_batch = None
+            self._step_query_start_loc = None  # the dummy batch rewrites the buffer
+            self._step_inputs_left = None
+            self.model_state.step_refresh = None
             # No actual tokens to run. A dummy run for DP or memory profiling.
             # DP padding can exceed max_model_len; split so each dummy request
             # fits a block-table row (bounded by max_num_reqs).
@@ -2547,15 +2734,30 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # ensuring that `copy_event` is recorded before calling postprocess.
         # This sequencing may slightly reduce latency as async D2H copy does not
         # need to wait for the postprocess to finish.
+        # A model that served the batch itself and drew the next drafts too
+        # (`ModelState.step_draft_tokens`) hands them over here: the state
+        # update below stores them, in its one launch (the speculator's copy
+        # and the store into the request states were two more).
+        step_drafts = None
+        if (
+            self._model_step_batch is input_batch
+            and self.speculator is not None
+            and self.pcp_manager is None
+            and self.pp_handler is None
+            and self.adaptive_verification is None
+            and num_spec_tokens == self.num_speculative_steps
+        ):
+            step_drafts = self.model_state.step_draft_tokens(input_batch)
         self.postprocess_sampled(
             input_batch.idx_mapping,
             sampler_output.sampled_token_ids,
             num_sampled,
             num_rejected,
             input_batch.query_start_loc,
+            draft_tokens=step_drafts,
         )
 
-        if self.speculator is not None:
+        if self.speculator is not None and step_drafts is None:
             assert self.sampler is not None
             if isinstance(self.speculator, DraftModelSpeculator):
                 self.speculator.prepare_propose(
@@ -2630,6 +2832,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         counts = self.model_state.take_draft_counts(input_batch)
         if counts is not None:
             return counts
+        if self._model_step_batch is input_batch:
+            # A batch the model serves itself verifies every draft it was
+            # scheduled, all of them drafted: the host's counts, as host
+            # tensors (the output's copies of them then launch nothing; the
+            # six launches below and two device-to-host copies ran every step).
+            counts = torch.from_numpy(
+                np.ascontiguousarray(
+                    input_batch.num_draft_tokens_per_req, dtype=np.int64
+                )
+            )
+            return counts, counts
         draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
         # -1 marks a draft slot without a draft token.
         num_drafted = (draft_tokens != -1).sum(dim=-1)

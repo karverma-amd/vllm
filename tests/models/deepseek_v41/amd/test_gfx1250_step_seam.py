@@ -18,6 +18,8 @@ from .test_gfx1250_step_config import text_config, vllm_config  # noqa: E402
 
 
 class Runner:
+    round_ok = False
+
     def __init__(self):
         self.forgot = 0
         self.asked = []
@@ -30,14 +32,13 @@ class Runner:
         self.calls.append("draft")
 
     def verify_outputs(self, requests):
-        out = torch.tensor([[11, 12, 13, -1, -1, -1]], dtype=torch.int32)
-        verdict = torch.tensor([[2], [3], [2]], dtype=torch.int32)
-        return out[:requests], verdict[:, :requests]
+        out = torch.tensor([[11, 12, 13, -1, -1, -1]], dtype=torch.int64)
+        return out[:requests], torch.tensor([3])[:requests], torch.tensor([3])[:requests]
 
     def draft_ids(self, requests):
         self.asked.append(requests)
         self.calls.append("ids")
-        return torch.arange(5, dtype=torch.int64).view(1, 5)
+        return torch.arange(5, dtype=torch.int32).view(1, 5)
 
 
 def config(**model):
@@ -213,6 +214,51 @@ def test_a_taken_batch_reads_the_runner_tables_not_the_builders():
     # a request's ring is the first block of its row of the state cache's table (not the runner's slot)
     assert compressed[0] is tables[2] and states[0] is tables[3] and int(states[0][0, 0]) == 31
     assert table_rows.tolist() == [0] * 6 and s.input_batch is ib
+
+
+def test_the_kernel_tables_stand_while_the_runner_hands_the_same_tables(monkeypatch):
+    """`TABLE_REUSE_ENV`: the runner hands a served batch the tuple of tables
+    of its last gather while no block table changed; the kernel block
+    tables mapped from them are then not mapped again. The step's bound on
+    the request's end is checked every step."""
+    monkeypatch.setenv(S.TABLE_REUSE_ENV, "1")
+    s = seam()
+    assert s.reuse_tables
+    ib, tables, slots, groups = step_model(s)
+    for _ in range(3):
+        assert s.takes(batch())
+        assert s.step_metadata(ib, tables, slots, groups) == {}
+    assert [g[0].mapped for g in groups] == [1, 1, 1, 1]
+    windows = s.inputs[0]
+    gathered = tuple(t.clone() for t in tables)  # a gather: another tuple
+    assert s.takes(batch())
+    assert s.step_metadata(ib, gathered, slots, groups) == {}
+    assert [g[0].mapped for g in groups] == [2, 2, 2, 2] and s.inputs[0][0] is not windows[0]
+    far = NS(num_reqs=1, num_tokens=6, seq_lens_cpu_upper_bound=np.array([1 << 30]), query_start_loc=ib.query_start_loc)
+    assert s.takes(batch())
+    assert s.step_metadata(far, gathered, slots, groups) is None and s.off is not None
+    # off unless asked for, and in check mode
+    monkeypatch.delenv(S.TABLE_REUSE_ENV)
+    assert not seam().reuse_tables
+    monkeypatch.setenv(S.TABLE_REUSE_ENV, "1")
+    monkeypatch.setenv(S.CHECK_ENV, "1")
+    assert not seam().reuse_tables
+
+
+def test_the_round_switch_fills_inputs_only_once_the_runner_checked(monkeypatch):
+    """`ROUND_ENV`: vLLM leaves a served step's inputs to the preparation
+    launch only after the runner held that launch's values against vLLM's
+    (`round_ok`), never once the kernel is off, never in check mode."""
+    assert not seam().round and not seam().fills_inputs()
+    monkeypatch.setenv(S.ROUND_ENV, "1")
+    s = seam()
+    assert s.round and not s.fills_inputs()
+    s.runner.round_ok = True
+    assert s.fills_inputs()
+    s.off = "a step's inputs"
+    assert not s.fills_inputs()
+    monkeypatch.setenv(S.CHECK_ENV, "1")
+    assert not seam().round
 
 
 def test_check_mode_keeps_vllm_metadata_beside_the_step():

@@ -265,7 +265,7 @@ CODE_PF_KB = 160   # the target entry's L2 code prefetch: the layer loop's hot c
 
 
 def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sources="", moe_ids="ids", split=False,
-          index_fp4=False, kv_fp4=False, kv_rec=False, ug_fp4=True):
+          index_fp4=False, kv_fp4=False, kv_rec=False, ug_fp4=True, draft_stamps=False):
     """The step kernel for TR target rows (TR // 6 requests) and trd draft rows (5 a request); NL target layers (NL < 40
     and ndr 0: a bring-up / shadow build of the first layers only). part: "all" (one launch), or the step as two launches
     on one stream: "target" (entry, target layers, head, sampling, verification) then "draft" (draft context, metadata,
@@ -283,6 +283,13 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
     ug_fp4 = bool(ug_fp4)
     if not ug_fp4:   # (keyed only off its default: the default build's key is unchanged)
         keyed = keyed + (("ug_fp4", False),)
+    # (vLLM, measurement) the draft launch stamps its start and its end (CTA 0, the steady counter) in tcom's two free words
+    # past COM_T0: with the target's stamps they split the time between two target launches into what ran before the draft
+    # launch, the draft launch, and what ran after it. Off by default: the default build's code and key are unchanged.
+    draft_stamps = bool(draft_stamps)
+    if draft_stamps:
+        assert ST.SPF.COM_T0 + 2 < ST.SPF.COM_EXIT, "tcom: two free words past COM_T0"
+        keyed = keyed + (("draft_stamps", True),)
     L = smem_layout(TR)
     TPG = TR * 10 // 3
     stx = hx.stx_dev
@@ -306,6 +313,9 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
         recv = [recv0, recv1, recv2, recv3] + [atab(fp, f"recv{o}")() for o in range(4, D.TP)]   # (past 4 ranks: from the table, not kernel arguments)
         if fx.const_expr(part != "draft"):   # (C2 kt-lite) this CTA's start stamp, by hardware CTA index (not the rotated role)
             hx.lite_put(recv[rank] + i64(STOP_OFF + LITE_PAD) + i64(hx.opaque_s(fx.block_idx.x)) * 4)
+        if fx.const_expr(draft_stamps and part == "draft"):   # (vLLM, measurement) the draft launch's start
+            if (hx.opaque_s(fx.block_idx.x) == 0) & (hx.opaque_v(fx.thread_idx.x) == 0):
+                hx.gstore(ST.tptr(tp, "tcom") + i64((ST.SPF.COM_T0 + 1) * 8), hx.clock())
         recv, tep = tp_epoch_begin(recv, fp, rank, (lo == fx.Int32(0)) if split else None)
         # (failure closure) a poll timing out in this launch stops every rank's later polls; the host fails the run
         stops = [(lambda o_=o_: atab(fp, f"recv{o_}")() + i64(STOP_OFF)) for o_ in range(D.TP)]   # (re-read in the slow path only)
@@ -441,6 +451,9 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
                 b = hx.opaque_s(hx.rot_bid())
                 sm = hx.lds_base()
                 ST.draft(tp, t, b, sm, cnt + i64((NL + NDR) * LCB), recv, rank, head_d=4, tep=tep)   # (S3 epz)
+                if fx.const_expr(draft_stamps and part == "draft"):   # (vLLM, measurement) the draft launch's end (CTA 0: the Markov drafts' CTA)
+                    if (b == 0) & (t == 0):
+                        hx.gstore(ST.tptr(tp, "tcom") + i64((ST.SPF.COM_T0 + 2) * 8), hx.clock())
         tp_epoch_end(fp, tep, (hi == fx.Int32(NL)) if split else None)
         hx.code_end(hx.opaque_v(fx.thread_idx.x), hx.opaque_s(hx.rot_bid()),
                     fptr(fp, "cyc") + i64(CODE_END_OFF + (8 if part == "draft" else 0)))

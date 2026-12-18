@@ -281,6 +281,36 @@ class ModelState(ABC):
         the speculator."""
         return False
 
+    # Set by the runner for a batch the model serves itself when the runner
+    # left some of the batch's inputs as the previous step had them (below):
+    # brings them all up to date in place. A path that reads the runner's
+    # inputs after all (vLLM's attention metadata, the regular forward)
+    # calls it first.
+    step_refresh: Any = None
+    # Set by the runner: it left the batch's positions, sequence lengths and
+    # input ids for the model to fill (`step_fills_inputs`).
+    step_inputs_left: bool = False
+
+    def step_reuses_tables(self) -> bool:
+        """Whether a batch the model serves itself reads its block tables
+        only where they hold live blocks, and no slot mappings: the runner
+        then gathers the tables when a block table changed, not every step,
+        and computes no slot mappings."""
+        return False
+
+    def step_fills_inputs(self) -> bool:
+        """Whether the model fills the positions, the input ids and the
+        sequence lengths of a batch it serves itself, from the request
+        states, as the runner would."""
+        return False
+
+    def step_draft_tokens(self, input_batch: InputBatch) -> torch.Tensor | None:
+        """The next step's draft tokens `[num_reqs, num_speculative_steps]`
+        (contiguous) when the model drew them itself while it served
+        `input_batch`, for the runner to store with the step's state update;
+        None: the speculator proposes."""
+        return None
+
     def step_runs_eagerly(self, batch_req_state: Any) -> bool:
         """Whether the model serves this scheduled batch itself, outside the
         runner's CUDA graphs (the model then owns the step's launches and
@@ -317,6 +347,16 @@ class ModelState(ABC):
         """Whether the custom sampler already ran the runner's `post_update`
         for these sampled tokens."""
         return False
+
+    def sample_logits(
+        self, hidden_states: torch.Tensor, input_batch: InputBatch
+    ) -> torch.Tensor:
+        """The logits fed to the sampler: of the step's hidden states' rows
+        `select_sample_hidden_states`. A model that sampled the step itself
+        gathers and projects nothing."""
+        return self.compute_sample_logits(
+            self.select_sample_hidden_states(hidden_states, input_batch)
+        )
 
     def dummy_sampler_run(self, sampler: Any, hidden_states: torch.Tensor) -> bool:
         """Run a model-specific sampler profiling pass.

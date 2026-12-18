@@ -104,6 +104,25 @@ def test_the_routed_up_gate_activations_are_a_build_switch():
     assert launcher_code_objects(build(C.ROWS_PER_REQ, "target", rank=1)[0])
 
 
+def test_the_draft_stamps_are_a_draft_only_measurement_build():
+    """`draft_stamps` adds the draft launch's start and end stamps: the
+    draft launch's code differs, within the scratch bound; the target
+    launch's code is the default build's."""
+    def elf(part, **kw):
+        launch, _ = step.build(
+            C.ROWS_PER_REQ, 0, part=part, sources="test", NL=C.NL, ndr=C.NDR,
+            trd=C.SPEC_TOKENS, kv_rec="fp8", **kw,
+        )
+        launch(0, 0, 0, 0, 0, 1.0, 0, 0, 0, C.NL, 0)
+        (code,) = launcher_code_objects(launch)
+        return code
+
+    plain, stamped = elf("draft"), elf("draft", draft_stamps=True)
+    assert stamped != plain
+    assert Q.scratch_bytes(stamped) <= SCRATCH_BOUND["draft"]
+    assert elf("target", draft_stamps=True) == elf("target")
+
+
 def test_the_start_stamps_are_past_the_stop_area():
     assert step.LITE_PAD >= R.STOP_WORDS * 4
 
@@ -134,3 +153,21 @@ def test_the_preparation_launch_compiles():
     assert Q.code_object_target(elf) == (C.ARCH, 32) and Q.entry_symbol(elf)
     assert Q.scratch_bytes(elf) == 0
     assert len(prep.keys(3)) == len(set(prep.keys(3)))
+
+
+def test_the_state_preparation_launch_compiles_and_keeps_the_pointer_places():
+    """A `state` build reads the rows' positions, tokens and the lookback
+    window from vLLM's request states; its pointers are past every other,
+    so one pointer table serves both builds."""
+    args = (C.ROWS_PER_REQ, C.SPEC_TOKENS, D.T_MAX, 3, 4, 3, 7, 129264, 4096, 8256, 480, 97 * 8)
+    plain = prep.build(*args)
+    plain(0, C.ROWS_PER_REQ, 1)
+    launch = prep.build(*args, state=True)
+    launch(0, C.ROWS_PER_REQ, 1)
+    (elf,) = launcher_code_objects(launch)
+    assert Q.code_object_target(elf) == (C.ARCH, 32) and Q.entry_symbol(elf)
+    assert Q.scratch_bytes(elf) == 0
+    assert elf != launcher_code_objects(plain)[0]
+    names = prep.keys(3, state=True)
+    assert names[: len(prep.keys(3))] == prep.keys(3) and names[len(prep.keys(3)) :] == list(prep.STATE_KEYS)
+    assert len(names) == len(set(names))
