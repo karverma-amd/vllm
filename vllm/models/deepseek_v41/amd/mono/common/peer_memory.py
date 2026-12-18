@@ -6,11 +6,18 @@
 # atom/mono/runtime/peer_memory.py
 """Symmetric peer memory for the in-kernel TP all-reduces, and the agreement every
 rank must reach before anything collective (a rank that turned the mono layer
-off alone would leave the others spinning on the GPU)."""
+off alone would leave the others spinning on the GPU).
+
+A TP group on one host shares its buffers through HIP IPC handles (AITER's
+`UncachedIpcHeap`). A group with more ranks than the host has GPUs spans hosts
+(TP8 over two 4-GPU trays): its buffers are HIP fabric allocations, mapped by
+every rank of the same UALink pod (`hip_fabric`, from ROCm/ATOM #4542)."""
 
 import torch
 import torch.distributed as dist
 from aiter.ops.flydsl.quick_allreduce_int4_ipc import UncachedIpcHeap
+
+from .hip_fabric import FabricRuntime, choose_transport
 
 
 # ---------------------------------------------------------------- TP agreement
@@ -64,7 +71,20 @@ class PeerBuffer:
         npes: int,
         device: torch.device,
         fine_grained: bool = False,
+        transport: str | None = None,
+        fabric: FabricRuntime | None = None,
     ):
+        """transport: "ipc" or "fabric"; None picks fabric for a group larger
+        than this host's GPU count (`hip_fabric.choose_transport`). fabric: the
+        HIP fabric runtime (injected by the CPU tests)."""
+        self.rank = rank
+        self._opened: list[int] = []
+        self._maps: list = []
+        self._fabric: FabricRuntime | None = None
+        self.transport = choose_transport(npes, torch.cuda.device_count(), transport) if npes > 1 else "ipc"
+        if self.transport == "fabric":
+            self._init_fabric(nbytes, group, rank, npes, device, fabric or FabricRuntime())
+            return
         self.local = (
             UncachedIpcHeap.alloc(nbytes, UncachedIpcHeap._HIP_DEVICE_MALLOC_FINEGRAINED)
             if fine_grained
@@ -72,8 +92,6 @@ class PeerBuffer:
         )
         # a view, not an owner: close() frees the memory under it
         self.bytes = torch.as_tensor(_DeviceBytes(self.local, nbytes), device=device)
-        self.rank = rank
-        self._opened: list[int] = []
         addresses = [self.local]
         if npes > 1:
             handles = UncachedIpcHeap.gather_object_list_via_broadcast(
@@ -99,13 +117,60 @@ class PeerBuffer:
                 ) from failure
         self.addresses = torch.tensor(addresses, dtype=torch.int64, device=device)
 
+    def _init_fabric(self, nbytes: int, group, rank: int, npes: int, device, fabric: FabricRuntime) -> None:
+        """The group spans hosts: every rank allocates and exports one fabric
+        allocation of `nbytes`, the (handle, size) pairs are gathered over
+        `group` (a CPU group reaches every host), and every rank maps every
+        peer's. A failed allocation, export or mapping on any rank raises
+        `MonoUnsupported` on all of them (ATOM's `PeerView._exchange_fabric`).
+
+        The local allocation is HIP's pinned fabric type, as ATOM measured it
+        over UALoE; it is never released while the process runs (only the
+        remote mappings are closed)."""
+        self._fabric = fabric
+        self.local, mine, failure = 0, None, None
+        try:
+            self._local_map = fabric.allocate(nbytes)
+            self.local = self._local_map.va
+            mine = (fabric.export_handle(self._local_map), self._local_map.size)
+        except Exception as err:  # noqa: BLE001 - every rank must still reach the agreements
+            failure = err
+        if not tp_agree(failure is None, group):
+            raise MonoUnsupported(
+                f"fabric peer memory allocation or export failed on {'this' if failure else 'another'} TP rank"
+            ) from failure
+        pairs: list = [None] * npes
+        dist.all_gather_object(pairs, mine, group=group)
+        addresses, failure = [], None
+        try:
+            for peer, (handle, size) in enumerate(pairs):
+                if peer == rank:
+                    addresses.append(self.local)
+                else:
+                    mapping = fabric.open_handle(handle, size)
+                    self._maps.append(mapping)
+                    addresses.append(mapping.va)
+        except Exception as err:  # noqa: BLE001 - every rank must still reach the agreement
+            failure = err
+        if not tp_agree(failure is None, group):
+            self.close()
+            raise MonoUnsupported(
+                f"fabric peer memory mapping failed on {'this' if failure else 'another'} TP rank"
+            ) from failure
+        self.bytes = torch.as_tensor(_DeviceBytes(self.local, nbytes), device=device)
+        self.addresses = torch.tensor(addresses, dtype=torch.int64, device=device)
+
     def close(self) -> None:
         """Close the peer mappings and free the local buffer; idempotent. Only once no
         kernel of any rank can still touch it (the runner is being dropped)."""
         opened, self._opened = self._opened, []
         for base in opened:
             UncachedIpcHeap.close_mem_handle(base)
+        maps, self._maps = self._maps, []
+        for mapping in maps:  # (a fabric group) the peers' mappings; the local allocation stays
+            self._fabric.close_mapping(mapping)
         if self.local:
             self.bytes = None
-            UncachedIpcHeap.free_device_mem(self.local)
+            if self.transport == "ipc":
+                UncachedIpcHeap.free_device_mem(self.local)
             self.local = 0
