@@ -55,39 +55,24 @@ def test_the_timeline_is_a_file_a_rank_when_asked(tmp_path):
 
 def test_the_receive_buffer_holds_the_kernel_layout():
     M = importlib.import_module(R.KERNELS + ".step")
-    hx = importlib.import_module(R.KERNELS + ".device")
-    n = R.recv_bytes(M.STOP_OFF, M.IXR_OFF)
+    lite = M.STOP_OFF + M.LITE_PAD
+    n = R.recv_bytes(M.STOP_OFF, lite)
     assert n % (2 << 20) == 0 and M.STOP_OFF == 2 * M.RECV_HALF
-    # past the halves: the STOP area, a failure record a CTA, the wait map, then the selections' exchange area
-    assert M.STOP_OFF + R.STOP_WORDS * 4 <= M.STOP_OFF + hx.FFS_OFF
-    assert M.STOP_OFF + hx.FFS_OFF + 16 * D.CTAS <= M.STOP_OFF + hx.WMAP_OFF
-    assert M.IXR_OFF == M.STOP_OFF + hx.WMAP_OFF + hx.WMAP_BYTES and M.IXR_OFF + R.IXR_BYTES <= n
+    # past the halves: the STOP area, then the target launch's start stamps
+    assert M.STOP_OFF + R.STOP_WORDS * 4 <= lite and lite + R.LITE_BYTES <= n
 
 
-def test_the_pinned_outputs_cover_the_expiry_words():
-    WP = importlib.import_module(R.KERNELS + ".attention").WP
-    params = WP.params_from()
-    assert R.expiry_bytes(params) >= 16896
-    assert R.expiry_bytes(dict(params, barstamp=True)) > R.expiry_bytes(dict(params, barstamp=False, awsplit=True))
-
-
-def test_the_failure_report_names_the_expired_sites_and_the_last_ctas():
-    hx = importlib.import_module(R.KERNELS + ".device")
-    assert R.EXPIRY_WORDS * 4 <= R.expiry_bytes(importlib.import_module(R.KERNELS + ".attention").WP.params_from())
-    expiry = [0] * R.EXPIRY_WORDS
-    expiry[hx.SITE_NB_PARK] = 0x33320
-    expiry[hx.SITE_WAIT0 + 3] = 0x33320
+def test_the_failure_report_names_the_stop_words_and_the_last_ctas():
     stop = [0x80033320 - (1 << 32)] + [0] * 4 + [1] + [0] * 10  # the STOP word as int32, rank 1 stopped at site 0
     start = 1 << 40
     exits = np.full(D.CTAS, start + 250_000, dtype=np.int64)
     exits[17] = start + 2_000_000
     exits[200] = 0
-    report = R.failure_report(expiry, stop, start, exits, hx._SITE_NAMES, hx.SITE_WAIT0)
-    assert "nb_park (site 0): 0x33320" in report and "global wait 3 (site 35): 0x33320" in report
+    report = R.failure_report(stop, start, exits)
     assert "[0] 0x80033320, [5] 0x1" in report
     assert "without an exit stamp: 1 [200]" in report and "last exits (CTA: ms): 17: 20.0, " in report
-    empty = R.failure_report([0] * R.EXPIRY_WORDS, [0] * 16, 0, np.zeros(D.CTAS, dtype=np.int64), {}, 32)
-    assert empty.startswith("expired waits: none; STOP area: none;") and empty.endswith("last exits (CTA: ms): none")
+    empty = R.failure_report([0] * 16, 0, np.zeros(D.CTAS, dtype=np.int64))
+    assert empty.startswith("STOP area: none;") and empty.endswith("last exits (CTA: ms): none")
 
 
 def test_the_draft_launch_is_issued_once_and_before_another_path_takes_over():
@@ -156,8 +141,10 @@ def test_a_request_votes_its_rotation_once():
 
 
 def test_the_receive_buffer_holds_the_start_stamps():
-    stop, ixr = 1 << 20, (1 << 20) + 8192 + 65536
-    assert R.recv_bytes(stop, ixr) >= ixr + R.IXR_BYTES + R.LITE_BYTES
+    stop = 1 << 20
+    assert R.recv_bytes(stop, stop + 4096) >= stop + 4096 + R.LITE_BYTES
+    with pytest.raises(AssertionError):
+        R.recv_bytes(stop, stop + 4)  # inside the STOP area
 
 
 def test_compile_only_is_scoped(monkeypatch):

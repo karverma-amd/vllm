@@ -30,7 +30,6 @@ import torch
 from . import buffers
 from . import weights as W
 from .kernels import dims as D
-from .plan import width_plan as WP
 from .weights import MonoUnsupported
 
 NL, NDR = D.LAYERS, D.DRAFT_LAYERS
@@ -242,18 +241,18 @@ class StepTables:
         self.step = {
             "kmeta": z32(T * 4),
             "knsel": z32(T),
-            "ksel": z32(T * 512),
+            "ksel": z32(T * 512 * 4),  # 16 B a slot {real, tag, prow, tag}
             "rpos": torch.zeros(T, dtype=torch.int64, device=dev),
             "kmeta_d": z32(T * 4),
             "rpos_d": torch.zeros(T, dtype=torch.int64, device=dev),
-            "ksel_d": z32(NDR * T * 512),
+            "ksel_d": z32(NDR * T * 512 * 4),
             "knsel_d": z32(T),
             "dids": z32(buffers.TD_MAX),
             "ctx_rcos": torch.zeros(T * 32, dtype=torch.float32, device=dev),
             "ctx_rsin": torch.zeros(T * 32, dtype=torch.float32, device=dev),
             "ctx_geom": z32(2 * NDR),  # the draft caches' block bytes, then their block tables' words a request
             "tids": z32(T),
-            "sparam": sparam_default(K["sample"].SP_ROWS, dev),
+            "sparam": sparam_default(T, dev),
             "ibat": z32(T, -1),
             "ibound1": z32(T),
             "ibound2": z32(T),
@@ -280,7 +279,7 @@ class StepTables:
         }
         # the selecting layers' scorer outputs and selections
         self.isel = {i: z32((T + 1) * 512, -1) for i in self.selecting}
-        self.irow = {i: z32((T + 1) * 512) for i in self.selecting}  # a selected key's slot
+        self.irow = {i: z32((T + 1) * 512 * 4) for i in self.selecting}  # a selected key: 16 B {real, tag, prow, tag}
         self.ilog = torch.zeros((T + 1) * ILW, dtype=torch.float32, device=dev)
         self.ibmax = torch.zeros((T + 1) * (ILW // 8), dtype=torch.float32, device=dev)
         self.icand = z32((T + 1) * 2048)
@@ -504,7 +503,7 @@ class StepTables:
         if block >= NL:  # a draft layer: window keys only
             j = block - NL
             p.update(
-                ksel=self.step["ksel_d"].data_ptr() + j * T * 512 * 4,
+                ksel=self.step["ksel_d"].data_ptr() + j * T * 512 * 16,
                 knsel=self.step["knsel_d"].data_ptr(),
             )
             return self._row_values(p, Ly)
@@ -549,10 +548,7 @@ class StepTables:
 
     def _row_values(self, p: dict, Ly: int) -> list[int]:
         """The row in LKEYS order: an unset value or switch (`ZERO_KEYS`) is 0,
-        any other unset pointer the zero buffer. The row's lflags also carry
-        the width plan's switch bits of table row `Ly` (a build compiles both
-        forms of a switched stage; the row's bit picks one)."""
-        p["lflags"] = p.get("lflags", 0) | WP.lflags_switches(Ly, NL, NDR)
+        any other unset pointer the zero buffer."""
         return [
             int(p[k]) if k in p else (0 if k in ZERO_KEYS else self.dummy.data_ptr())
             for k in self.M.LKEYS
