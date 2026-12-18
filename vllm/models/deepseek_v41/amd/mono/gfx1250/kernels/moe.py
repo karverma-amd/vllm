@@ -220,8 +220,11 @@ def ldb_g(row, srow, ks, l):
             hx.gload(srow + i64(ks * 4), I32))
 
 
+UG_FP4 = [True]   # (trace-time, set by step.build's body) False: the target's routed UG keeps MXFP8 activations, as the draft's
+
+
 def _q8t(c):   # (q8T) plain Python: the target launch (the routed router shape), not the draft's top-3
-    return c.get("ktop", TOPK) == TOPK
+    return UG_FP4[0] and c.get("ktop", TOPK) == TOPK
 
 
 X4LO, X4LS = 220000 + 8192, 250720 + 2048   # (ugbq) the f0 row's MXFP4 row (2560 B) + codes (160 B), in the dead X8LO row's span

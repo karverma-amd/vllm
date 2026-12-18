@@ -76,6 +76,9 @@ NORETRY_PARAM = "/sys/module/amdgpu/parameters/noretry"
 CODEGEN_ENV = "LLVM_GFX1250_ANY_XNACK_CODEGEN"
 TIMELINE_ENV = "VLLM_DSV41_MONO_TIMELINE"
 ROTATION_ENV = "VLLM_DSV41_MONO_ROTATION"
+# the activations of the target's routed up / gate GEMM: "fp4" (ROCm/ATOM #4542's kernel as it is served) or "fp8"
+# (MXFP8, as vLLM's regular path and the #4540 kernel compute them)
+UG_ACT_ENV = "VLLM_DSV41_MONO_UG_ACT"
 # the host's way through the idle time before a step (the timeline's columns, ms since the previous step's draft launch
 # completed): the samplers took the outputs, the proposal took the drafts, the next batch reached the worker, its
 # attention metadata was being built, the model's forward was entered, the launch was issued
@@ -343,6 +346,10 @@ class StepRunner:
         # the cluster rotation (`RotationVote`): the launch's `rot` argument; while a request votes, its target
         # launches' start stamps are copied with the STOP area
         self._rotation = rotation_mode(os.environ.get(ROTATION_ENV))
+        ug_act = os.environ.get(UG_ACT_ENV) or "fp4"
+        if ug_act not in ("fp4", "fp8"):
+            raise MonoUnsupported(f"{UG_ACT_ENV}={ug_act!r}: fp4 or fp8")
+        self._ug_fp4 = ug_act == "fp4"
         self._vote = RotationVote(self.rank)
         if isinstance(self._rotation, int):
             self._vote.rot = self._rotation
@@ -376,9 +383,9 @@ class StepRunner:
         self.launchers = self._build()
         self._fast: list = [None, None, None]
         logger.info(
-            "gfx1250 step: built in %.1f s, %.1f MB scratch, %.1f MB receive, kv %s%s%s (rank %d)",
+            "gfx1250 step: built in %.1f s, %.1f MB scratch, %.1f MB receive, kv %s, routed up/gate activations %s%s%s (rank %d)",
             time.perf_counter() - t0, sum(t.numel() for t in self.scratch.values()) / 2**20,
-            nbytes / 2**20, kv_rec, "" if forced is None else f", forced acceptance {forced}",
+            nbytes / 2**20, kv_rec, ug_act, "" if forced is None else f", forced acceptance {forced}",
             "" if self._rotation is None else f", cluster rotation {self._rotation}", self.rank,
         )
 
@@ -394,7 +401,7 @@ class StepRunner:
         M = self.K["step"]
         built = [
             M.build(ROWS_PER_REQ, self.rank, NL=NL, ndr=NDR, trd=D.DSPARK_W, part=part,
-                    sources=self._sources, kv_rec=self.kv_rec)
+                    sources=self._sources, kv_rec=self.kv_rec, ug_fp4=self._ug_fp4)
             for part in ("target", "draft")
         ]
         look, S = self.tables.lookup, self.scratch
