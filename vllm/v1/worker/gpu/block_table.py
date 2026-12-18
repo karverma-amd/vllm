@@ -102,6 +102,11 @@ class BlockTables:
             torch.zeros_like(b.gpu) for b in self.block_tables
         ]
         self._num_dirty_rows = 0
+        # Bumped by every change of the block tables and by every rewrite of
+        # the forward-pass tables (`input_block_tables`): while it stands,
+        # the tables a gather left there are that gather's, less the
+        # sliding-window masking of blocks that fell out of the window since.
+        self.version = 0
 
         self.slot_mappings = make_slot_mappings(
             self.num_kv_cache_groups, self.max_num_batched_tokens, self.device
@@ -141,6 +146,8 @@ class BlockTables:
         new_block_ids: tuple[Sequence[int], ...],
         overwrite: bool,
     ) -> None:
+        if overwrite or any(new_block_ids):
+            self.version += 1
         for i in range(self.num_kv_cache_groups):
             start = self.num_blocks.np[i, req_index] if not overwrite else 0
             block_ids = new_block_ids[i]
@@ -203,6 +210,7 @@ class BlockTables:
             out_ptrs = self.input_block_table_ptrs
             num_rows = max(num_rows, self._num_dirty_rows)
             self._num_dirty_rows = num_reqs
+            self.version += 1
         else:
             assert out_ptrs is not None
             assert len(out) == self.num_kv_cache_groups
@@ -233,6 +241,7 @@ class BlockTables:
         # block rather than through the previous real step's (stale) block
         # ids, which may point at blocks since freed and reallocated.
         num_rows = max(num_reqs, self._num_dirty_rows)
+        self.version += 1
         for block_table in self.input_block_tables:
             block_table[:num_rows].zero_()
         # Profiling may populate the returned rows with valid block IDs.

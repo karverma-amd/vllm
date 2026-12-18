@@ -45,6 +45,16 @@ logger = init_logger(__name__)
 # (`kernels/dims.py`), so they are imported where a step first needs them.
 KV_RECORD = {"auto": "fp8", "fp8": "fp8", "fp8_ds_mla": "fp8", "nvfp4_ds_mla": "fp4"}
 CHECK_ENV = "VLLM_DSV41_MONO_CHECK"
+# Fewer launches between two target launches, each off unless "1" (not yet validated on a GPU):
+#   TABLE_REUSE  the runner gathers a served batch's block tables, and this seam maps them to kernel blocks, when a
+#                block table changed, not every step; the runner computes no slot mappings for it;
+#   ROUND        the drafts the kernel drew are stored by vLLM's state update (one launch), and, once the state
+#                preparation launch's values matched vLLM's on the first served steps (`runner.ROUND_CHECKS`), it fills
+#                the step's positions, input ids, sequence lengths and lookback window from the request states instead
+#                of three vLLM launches.
+# Neither applies in check mode, where the regular forward reads all of them every step.
+TABLE_REUSE_ENV = "VLLM_DSV41_MONO_TABLE_REUSE"
+ROUND_ENV = "VLLM_DSV41_MONO_ROUND"
 CHECK_MAP_ENV = "VLLM_DSV41_MONO_CHECK_MAP"  # prefix of each rank's address map (check mode)
 
 _draft: Any = None  # the DSpark model of this worker (a weak reference)
@@ -149,6 +159,13 @@ class StepSeam:
         )
         self.masked = bool(vllm_config.model_config.masked_token_ids)
         self.check = os.environ.get(CHECK_ENV, "0") == "1"
+        self.reuse_tables = os.environ.get(TABLE_REUSE_ENV, "0") == "1" and not self.check
+        self.round = os.environ.get(ROUND_ENV, "0") == "1" and not self.check
+        self._mapped: tuple | None = None  # (the runner's tables, vLLM's groups) -> the step's kernel tables (`_inputs`)
+        # (ROUND) vLLM's request states of the step being prepared, and whether vLLM left the step's positions, input
+        # ids, sequence lengths and lookback window to the preparation launch (the model state's `prepare_inputs`)
+        self.state: tuple | None = None
+        self.inputs_left = False
         self.req_ok = torch.zeros(sampler.sampling_states.max_num_reqs, dtype=torch.bool).numpy()
         self.runner: Any = None
         self.off: str | None = None  # why the kernel serves nothing more
@@ -218,7 +235,7 @@ class StepSeam:
         try:
             self.runner = StepRunner(
                 self.model.model, self.model.lm_head, draft.model, text, self.kv_rec,
-                self.forced, get_parallel_drafting_token_id(text),
+                self.forced, get_parallel_drafting_token_id(text), state_prep=self.round,
             )
         except MonoUnsupported as err:
             self.off = str(err)
@@ -272,6 +289,12 @@ class StepSeam:
         self._skipped = ({}, regular)
         return self._skipped[0]
 
+    def fills_inputs(self) -> bool:
+        """Whether the preparation launch fills the next served step's
+        positions, input ids, sequence lengths and lookback window itself
+        (`ROUND_ENV`, once its values matched vLLM's: `StepRunner.round_ok`)."""
+        return self.round and self.off is None and self.runner is not None and self.runner.round_ok
+
     def _decline(self, why: str, base, args):
         """A taken step the kernel does not run after all: the kernel serves
         nothing more, and vLLM's regular forward serves this step -- over
@@ -303,6 +326,16 @@ class StepSeam:
         it."""
         from .inputs import step_refusal
 
+        end = int(input_batch.seq_lens_cpu_upper_bound[: input_batch.num_reqs].max())
+        kept = self._mapped
+        if self.reuse_tables and kept is not None and kept[0] is block_tables and kept[1] is attn_groups:
+            # the runner gathered nothing since (the same tuple of tables: `ModelState.step_reuses_tables`): the kernel
+            # block tables mapped from them stand (a launch a cache group otherwise)
+            windows, compressed, states = kept[2]
+            logger.info_once("gfx1250 step: the block tables of a served step are gathered when one changed.")
+            why = step_refusal(input_batch.num_tokens, end, min(w.shape[1] for w in windows))
+            return why if why is not None else (windows, compressed, states, self._table_rows)
+        self._mapped = None
         t, groups, mapped = self.runner.tables, self._groups(attn_groups), {}
 
         def table(prefix):
@@ -332,10 +365,11 @@ class StepSeam:
                 # slot is that block * RING + position % RING; the runner's slot mapping, a paged cache's, is not it):
                 # the preparation launch reads it there
                 states[i] = ring
-        end = int(input_batch.seq_lens_cpu_upper_bound[: input_batch.num_reqs].max())
         why = step_refusal(input_batch.num_tokens, end, min(w.shape[1] for w in windows))
         if why is not None:
             return why
+        if self.reuse_tables:
+            self._mapped = (block_tables, attn_groups, (windows, compressed, states))
         return windows, compressed, states, self._table_rows
 
     def _check_inputs(self, md: dict) -> None:
@@ -405,6 +439,7 @@ class StepSeam:
                 batch.req_ids, states_np.temperature.np[idx], states_np.top_p.np[idx],
                 [int(states_np.seeds.np[i]) if states_np.seeds_set[i] else None for i in idx],
                 draft_temperatures=states_np.draft_temperature.np[idx], marks=self.marks,
+                state=self.state if self.round else None, state_only=self.inputs_left,
             )
         except MonoUnsupported as err:  # refused before any launch: the regular path serves the step
             return self._decline(f"a taken step's launch: {err}", base, args)
@@ -445,19 +480,20 @@ class StepSeam:
 
         if self.served is None or self.served is not input_batch:
             return None
-        out, verdict = self.runner.verify_outputs(input_batch.num_reqs)
+        out, num_sampled, num_rejected = self.runner.verify_outputs(input_batch.num_reqs)
         self.marks["take"] = time.perf_counter()
         return SamplerOutput(
-            sampled_token_ids=out.to(torch.int64),
+            sampled_token_ids=out,
             logprobs_tensors=None,
             num_nans=None,
-            num_sampled=verdict[0] + 1,  # the accepted drafts and the bonus token
-            num_rejected=verdict[1].clone(),
+            num_sampled=num_sampled,  # the accepted drafts and the bonus token
+            num_rejected=num_rejected,
         )
 
     def drafts(self, input_batch) -> torch.Tensor | None:
-        """The next step's drafts `[requests, 5]` when the kernel served
-        `input_batch`, else None (the DSpark proposal runs)."""
+        """The next step's drafts `[requests, 5]` (int32, for the caller to
+        copy) when the kernel served `input_batch`, else None (the DSpark
+        proposal runs)."""
         served, self.served = self.served, None
         if self.runner is not None:  # before DSpark's proposal too: in stream order, as the step's own
             self.runner.launch_draft()

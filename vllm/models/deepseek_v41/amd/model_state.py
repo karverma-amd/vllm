@@ -29,6 +29,9 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
         self._zero_replay_start: torch.Tensor | None = None
         # the batch of the step whose attention metadata was built last
         self._step_batch: Any | None = None
+        # gfx1250: the lookback window the step kernel fills itself, should
+        # the regular path need it after all (`_refresh_step`)
+        self._lookback_left: tuple | None = None
 
     def _build_attn_metadata(
         self,
@@ -45,11 +48,13 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
         prelaunched: list[Any] = []
         if not for_capture:
             self._step_batch = input_batch
+            self._lookback_left = None  # (a previous step's: this step's is set by `prepare_inputs`, after this)
             if self._step_seam is not None:
                 # gfx1250: a batch the step kernel takes reads the block tables
                 # and slot mappings directly; no builder runs for it, unless
                 # the kernel declines the step once the forward has it.
                 def regular() -> dict[str, Any]:
+                    self._refresh_step()
                     return super(DeepseekV41RocmModelState, self)._build_attn_metadata(
                         input_batch,
                         cudagraph_mode,
@@ -66,6 +71,8 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
                 )
                 if step is not None:
                     return step
+                # vLLM's builders read the runner's inputs of the batch
+                self._refresh_step()
             if step_glue_on():
                 prelaunched = swa_group_meta.prelaunch_swa(
                     input_batch,
@@ -129,6 +136,70 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
     def step_runs_eagerly(self, batch_req_state: Any) -> bool:
         seam = self._step_seam
         return seam is not None and seam.takes(batch_req_state)
+
+    def _step_lean(self) -> Any:
+        """The seam, when the runner may leave inputs of a served batch as
+        they were: nothing else of this model state reads them then. 2D
+        positions are derived from the runner's. The decoder replay
+        (`_prepare_replay_batch`) reads the tables and slot mappings only of
+        a batch with a prefilling request, a captured graph or DP: a served
+        batch is an eager decode step of one TP group (`StepSeam._refusal`,
+        `config_refusal`), and that method runs after the builders, which
+        refresh the inputs when they run."""
+        seam = self._step_seam
+        if seam is None or self.rope_state is not None:
+            return None
+        return seam
+
+    def step_reuses_tables(self) -> bool:
+        seam = self._step_lean()
+        return seam is not None and seam.reuse_tables
+
+    def step_fills_inputs(self) -> bool:
+        seam = self._step_lean()
+        return seam is not None and seam.fills_inputs()
+
+    def step_draft_tokens(self, input_batch: Any) -> torch.Tensor | None:
+        seam = self._step_seam
+        if seam is None or not seam.round or seam.served is not input_batch:
+            return None
+        return seam.drafts(input_batch)
+
+    def prepare_inputs(self, input_batch: Any, req_states: Any) -> dict[str, Any]:
+        seam = self._step_seam
+        if seam is not None and seam.round:
+            # what the state preparation launch reads: the batch's index
+            # map, the request states, vLLM's sequence lengths
+            seam.state = (
+                input_batch.idx_mapping,
+                req_states.num_computed_tokens.gpu,
+                req_states.last_sampled_tokens,
+                req_states.draft_tokens,
+                req_states.all_token_ids.gpu,
+                input_batch.seq_lens,
+            )
+            seam.inputs_left = self.step_inputs_left
+        if not self.step_inputs_left or self.lookback_token_ids is None:
+            self._lookback_left = None
+            return super().prepare_inputs(input_batch, req_states)
+        # The step kernel's preparation launch gathers the lookback window
+        # (and the positions it is gathered at) itself.
+        logger.info_once(
+            "gfx1250 step: the preparation launch fills the served steps' "
+            "positions, input ids, sequence lengths and lookback window."
+        )
+        self._lookback_left = (input_batch, req_states)
+        return {"lookback_token_ids": self.lookback_token_ids}
+
+    def _refresh_step(self) -> None:
+        """Before a path that reads the runner's inputs of a served batch:
+        whatever the runner and this state left as the previous step had it
+        (`ModelState.step_refresh`), brought up to date in place."""
+        if self.step_refresh is not None:
+            self.step_refresh()
+        left, self._lookback_left = self._lookback_left, None
+        if left is not None:
+            self._fill_lookback(*left)
 
     def _step_samplers(self, sampler: Any) -> tuple[Any, Any]:
         from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
@@ -244,6 +315,16 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
     def post_update_done(self, sampled_tokens: torch.Tensor) -> bool:
         head = self._mono_head
         return head is not None and head.post_update_done(sampled_tokens)
+
+    def sample_logits(
+        self, hidden_states: torch.Tensor, input_batch: Any
+    ) -> torch.Tensor:
+        seam = self._step_seam
+        if seam is not None and seam.served is not None:
+            # The step kernel sampled and verified: no row is gathered, and
+            # nothing reads these logits.
+            return hidden_states.new_empty((input_batch.logits_indices.shape[0], 0))
+        return super().sample_logits(hidden_states, input_batch)
 
     def compute_sample_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         seam = self._step_seam

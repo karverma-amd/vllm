@@ -9,6 +9,7 @@ import os
 from types import SimpleNamespace as NS
 
 import numpy as np
+import torch
 import pytest
 
 pytest.importorskip("flydsl")
@@ -93,6 +94,63 @@ def test_the_draft_launch_is_issued_once_and_before_another_path_takes_over():
     assert calls == [(R.DRAFT, ("args",)), "launched", ("forget", ["a"])]
 
 
+def _prep_runner(state_prep):
+    """A runner's preparation-launch binding over stand-in buffers: one
+    state cache, a 3-token lookback window."""
+    from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import prep
+
+    r = R.StepRunner.__new__(R.StepRunner)
+    names = ("rpos tids dids kmeta ibat ibound1 ibound2 cplan1 wplan1 cplan2 wplan2 ctx_rcos ctx_rsin sparam snap "
+             "slots4").split()
+    r.tables = NS(lookup={"depth": 3, "token_map": torch.zeros(8, dtype=torch.int32)}, caches={"state": {4: None}},
+                  step={k: torch.zeros(8, dtype=torch.int32) for k in names})
+    r.scratch = {k: torch.zeros(8, dtype=torch.int32) for k in ("cnt", "ss", "mbest")}
+    r.draft_rope = torch.zeros(8)
+    r.sampling = NS(pinned=torch.zeros(8))
+    r.K = {"prep": prep}
+    r._state_prep = state_prep
+    r._prep_keys = prep.keys(1, state_prep)
+    r._ptab = torch.zeros(len(r._prep_keys), dtype=torch.int64)
+    r._prep_bound = None
+    step = dict(
+        input_ids=torch.zeros(6, dtype=torch.int32), positions=torch.zeros(6, dtype=torch.int64),
+        table_rows=torch.zeros(6, dtype=torch.int32), state_tables={4: torch.zeros(1, 4, dtype=torch.int32)},
+        lookback=torch.zeros(1, 3, dtype=torch.int32),
+    )
+    state = (
+        torch.zeros(1, dtype=torch.int64), torch.zeros(4, dtype=torch.int32), torch.zeros(4, 1, dtype=torch.int64),
+        torch.zeros(4, 5, dtype=torch.int64), torch.zeros(4, 64, dtype=torch.int32), torch.zeros(1, dtype=torch.int32),
+    )
+    return r, step, state
+
+
+def test_the_state_preparation_launch_is_pointed_at_the_request_states():
+    r, step, state = _prep_runner(True)
+    key = r._bind_prep(**step, state=state)
+    word = dict(zip(r._prep_keys, r._ptab.tolist()))
+    idx, computed, last, drafts, history, seq_lens = state
+    assert word["idx"] == idx.data_ptr() and word["nct"] == computed.data_ptr() and word["last"] == last.data_ptr()
+    assert word["drf"] == drafts.data_ptr() and word["atok"] == history.data_ptr() and word["seql"] == seq_lens.data_ptr()
+    assert (word["dstr"], word["astr"]) == (5, 64)
+    assert word["pos"] == step["positions"].data_ptr() and word["look"] == step["lookback"].data_ptr()
+    # the same tensors: the same key, nothing rebound; no request states: another key, their words zero
+    assert r._bind_prep(**step, state=state) == key
+    other = r._bind_prep(**step)
+    assert other != key
+    word = dict(zip(r._prep_keys, r._ptab.tolist()))
+    assert all(word[k] == 0 for k in r.K["prep"].STATE_KEYS) and word["pos"] == step["positions"].data_ptr()
+    # a layout the launch does not read as vLLM's
+    bad = (*state[:2], state[2].to(torch.int32), *state[3:])
+    with pytest.raises(R.MonoUnsupported, match="request states"):
+        r._bind_prep(**step, state=bad)
+
+
+def test_a_runner_without_the_state_launch_binds_as_before():
+    r, step, _ = _prep_runner(False)
+    r._bind_prep(**step)
+    assert len(r._ptab) == len(r.K["prep"].keys(1)) and "idx" not in r._prep_keys
+
+
 def test_the_rotation_switch():
     assert R.rotation_mode(None) is None and R.rotation_mode("off") is None
     assert R.rotation_mode("vote") == "vote" and R.rotation_mode("2") == 2
@@ -164,6 +222,25 @@ def test_the_statistics_line_leaves_the_waits_between_requests_out():
     line = stats.add(5008 * tick, 5.7, 5)
     assert line == "4 steps: period 8.000 ms, target launch 5.600 ms, 4.00 tokens a step, 500 tokens/s"
     assert stats.steps == 0 and stats.add(5016 * tick, 5.5, 1) is None and stats.periods == [8.0]
+
+
+def test_the_statistics_line_splits_the_time_between_two_targets():
+    """A measurement build's draft stamps: before the draft launch, the
+    draft launch, after it; a step after a wait for a request is left out."""
+    stats = R.StepStats(every=3)
+    ms = 100_000  # ticks a millisecond
+    # target 0: starts at 10 ms, runs 2 ms
+    assert stats.add(10 * ms, 2.0, 4, end=12 * ms, draft=(0, 0)) is None
+    # its draft: 12.05 .. 12.25 ms; target 1 starts at 12.30 ms
+    assert stats.add(1_230_000, 2.0, 4, end=1_430_000, draft=(1_205_000, 1_225_000)) is None
+    # a new request 400 ms later: no period, no split
+    line = stats.add(41_430_000, 2.0, 4, end=41_630_000, draft=(1_435_000, 1_455_000))
+    assert "period 2.300 ms" in line
+    assert "between targets: 0.050 ms before the draft launch, draft launch 0.200 ms, 0.050 ms after it (1 steps)" in line
+    # a build without the stamps says nothing of it
+    plain = R.StepStats(every=2)
+    plain.add(10 * ms, 2.0, 4, end=12 * ms)
+    assert "between targets" not in plain.add(1_230_000, 2.0, 4, end=1_430_000)
 
 
 def test_the_numa_opt_out_only_replaces_the_default_policy(tmp_path, monkeypatch):
