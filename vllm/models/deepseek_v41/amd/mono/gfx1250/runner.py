@@ -161,6 +161,25 @@ def layer_stamp_record(step: int, start: int, end: int, draft: tuple | None, sta
     return head.tobytes() + stamps.tobytes()
 
 
+FIRST_STEPS = 12  # (a GAP_ENV build) a request's first served steps whose times are logged when it ends
+
+
+def first_steps_line(first: list, steps: int) -> str:
+    """A request's first served steps, `(target start, GPU ms, last exit)`
+    each (100 MHz ticks): the periods between their target launches' starts,
+    the launches, and the time from each launch's end to the next one's start.
+    A short answer is a few steps long, so what its first steps cost over a
+    steady step is what its tokens a second lose."""
+    starts = [s for s, _, _ in first]
+    periods = " ".join(f"{(b - a) / 1e5:.3f}" for a, b in zip(starts, starts[1:]))
+    gaps = " ".join(f"{(first[i + 1][0] - first[i][2]) / 1e5:.3f}" for i in range(len(first) - 1))
+    launches = " ".join(f"{ms:.3f}" for _, ms, _ in first)
+    return (
+        f"a request of {steps} served steps, its first {len(first)}: periods {periods} ms; "
+        f"target launches {launches} ms; from a launch's end to the next one's start {gaps} ms"
+    )
+
+
 def recv_bytes(stop_off: int, lite_off: int) -> int:
     """Bytes of a rank's receive buffer: the two parity halves (the step epoch
     flips between them), the STOP area at `stop_off`, then the target launch's
@@ -403,6 +422,9 @@ class StepRunner:
         self._stop_wait = 0.0
         self._t_issued = 0.0  # (a GAP_ENV build) when the host had issued the last target launch
         self._queued: list[float] = []  # the launches' start stamps less those times (seconds, an unknown clock offset)
+        self._first_key: tuple | None = None  # (a GAP_ENV build) the request being served, its first steps, its steps
+        self._first: list[tuple] = []
+        self._first_n = 0
         self._vote = RotationVote(self.rank)
         if isinstance(self._rotation, int):
             self._vote.rot = self._rotation
@@ -606,6 +628,10 @@ class StepRunner:
             )
         # (a GAP_ENV build) tcom's two words past the start stamp: the start and end of the draft launch before this target
         draft = (int(stamps[1]), int(stamps[2])) if self._gap else None
+        if self._gap:  # the request's first served steps (`first_steps_line`, logged when the next request starts)
+            self._first_n += 1
+            if len(self._first) < FIRST_STEPS:
+                self._first.append((int(stamps[0]), ms, int(exits.max())))
         if self._lstamp_owed:  # (a LAYER_STAMPS_ENV build) this launch was a sampled one: its layer stamps, to the file
             self._lstamp_owed = False
             M = self.K["step"]
@@ -843,6 +869,10 @@ class StepRunner:
         # The previous launch's STOP area: its copy queues behind that step's draft launch for GPU room, so this
         # step's host preparation, which needs none of it, runs first.
         self._check_previous()
+        if self._gap and tuple(req_ids) != self._first_key:  # (measurement) another request: the last one's first steps
+            if len(self._first) > 1 and self.rank == 0:
+                logger.info("gfx1250 step: %s", first_steps_line(self._first, self._first_n))
+            self._first_key, self._first, self._first_n = tuple(req_ids), [], 0
         vote = self._vote
         if self._rotation == "vote":
             vote.begin(tuple(req_ids))
