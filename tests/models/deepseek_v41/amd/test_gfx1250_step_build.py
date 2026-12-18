@@ -21,7 +21,8 @@ from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import dims as D  # noqa:
 from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import prep, step  # noqa: E402
 
 WIDTHS = range(C.ROWS_PER_REQ, C.MAX_ROWS + 1, C.ROWS_PER_REQ)
-SCRATCH_BOUND = {"target": 704, "draft": 80}  # bytes a lane
+# bytes a lane, by the TP width the kernels are built for (a two-tray TP8 spills more in both launches)
+SCRATCH_BOUND = {4: {"target": 704, "draft": 80}, 8: {"target": 712, "draft": 120}}[C.TP]
 
 
 @pytest.fixture(autouse=True)
@@ -56,8 +57,8 @@ def test_the_step_builds_for_gfx1250_wave32(rows, part, kv_rec):
     (elf,) = elfs
     assert Q.code_object_target(elf) == (C.ARCH, 32)
     assert Q.entry_symbol(elf)
-    # The launches spill VGPRs under FlyDSL 0.5.5: the target 688 B a lane,
-    # the draft 8 B. A build that spills more has regressed.
+    # The launches spill VGPRs under FlyDSL 0.5.5: at TP4 the target 688 B a
+    # lane, the draft 8 B. A build that spills more has regressed.
     assert Q.scratch_bytes(elf) <= SCRATCH_BOUND[part]
     # admission with these code objects on a device that keeps a CTA a CU
     binaries = [(elf, Q.entry_symbol(elf), D.CTAS, step.BLOCK, info["SMEM"], D.CL)]

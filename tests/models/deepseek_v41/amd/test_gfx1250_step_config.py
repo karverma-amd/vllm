@@ -25,7 +25,7 @@ def text_config():
 def vllm_config():
     return NS(
         parallel_config=NS(
-            tensor_parallel_size=4,
+            tensor_parallel_size=C.TP,
             pipeline_parallel_size=1,
             data_parallel_size=1,
             prefill_context_parallel_size=1,
@@ -107,7 +107,7 @@ def test_real_verification_forces_nothing():
 @pytest.mark.parametrize(
     "path, value, why",
     [
-        ("parallel_config.tensor_parallel_size", 8, "tensor parallel size 8"),
+        ("parallel_config.tensor_parallel_size", 2 * C.TP, f"tensor parallel size {2 * C.TP}"),
         ("parallel_config.tensor_parallel_size", 2, "tensor parallel size 2"),
         ("parallel_config.data_parallel_size", 2, "parallelism"),
         ("parallel_config.decode_context_parallel_size", 8, "parallelism"),
