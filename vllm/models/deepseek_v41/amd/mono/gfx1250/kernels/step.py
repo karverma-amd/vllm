@@ -68,6 +68,12 @@ WAVES_PER_EU = 4      # the step body's occupancy hint (FlyDSL rocdl.waves_per_e
 RECV_HALF = D.RECV_SLOTS * D.TP_TG * 16 + D.RECV_TAIL   # bytes a parity half of a receive buffer (TP regions + tail)
 STOP_OFF = 2 * RECV_HALF   # a receive buffer's STOP word, past the two halves (never zeroed a step: runner.STOP_OFF)
 LITE_PAD = 4096   # the kt-lite stamps (256 CTAs x 4 B) past the STOP word, in the receive buffer's slack (no peer writes there)
+# (vLLM, measurement: build(layer_stamps=True)) the layer stamps, past the kt-lite stamps in the same slack: i32
+# [layer 0 .. LAYERS + DRAFT_LAYERS][part][CTA role], the low 32 bits of the 100 MHz steady counter when thread 0 of the
+# CTA with that (rotated) role enters the layer's part 0 (A .. the UG), 1 (the routed down) and 2 (the push .. the end)
+LSTAMP_PAD, LSTAMP_PARTS = 8192, 3
+LSTAMP_BYTES = (D.LAYERS + D.DRAFT_LAYERS) * LSTAMP_PARTS * D.CTAS * 4
+assert LSTAMP_PAD >= LITE_PAD + 4 * D.CTAS and LSTAMP_PAD + LSTAMP_BYTES <= (2 << 20), "recv: layer stamps past the kt-lite ones, inside 2 MB"
 assert ES.LOOK_OFF >= ST.SOFF2 + 4096 and ES.LOOK_END == RECV_HALF   # (englook) its words past the tail's
 # (build-time receive-half map check, TP4 / TP8: the offsets inside one parity half, in address order, must not overlap and must
 # fit the half; each is a constant derived from TP, so a TP change moves them)
@@ -265,7 +271,7 @@ CODE_PF_KB = 160   # the target entry's L2 code prefetch: the layer loop's hot c
 
 
 def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sources="", moe_ids="ids", split=False,
-          index_fp4=False, kv_fp4=False, kv_rec=False, ug_fp4=True, draft_stamps=False):
+          index_fp4=False, kv_fp4=False, kv_rec=False, ug_fp4=True, draft_stamps=False, layer_stamps=False):
     """The step kernel for TR target rows (TR // 6 requests) and trd draft rows (5 a request); NL target layers (NL < 40
     and ndr 0: a bring-up / shadow build of the first layers only). part: "all" (one launch), or the step as two launches
     on one stream: "target" (entry, target layers, head, sampling, verification) then "draft" (draft context, metadata,
@@ -290,6 +296,12 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
     if draft_stamps:
         assert ST.SPF.COM_T0 + 2 < ST.SPF.COM_EXIT, "tcom: two free words past COM_T0"
         keyed = keyed + (("draft_stamps", True),)
+    # (vLLM, measurement) every CTA stamps its entry to each layer's three parts (LSTAMP_PAD): where a launch's time
+    # goes, layer by layer and role by role. It changes both launches' code (their times are this build's, not the
+    # default's). Off by default: the default build's code and key are unchanged.
+    layer_stamps = bool(layer_stamps)
+    if layer_stamps:
+        keyed = keyed + (("layer_stamps", True),)
     L = smem_layout(TR)
     TPG = TR * 10 // 3
     stx = hx.stx_dev
@@ -311,6 +323,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
         hx.IPF_FLAGS_KB = hx.IPF_FLAGS_KB_DRAFT if part == "draft" else hx.IPF_FLAGS_KB_TARGET   # (ipw20) this launch's wait_flags window
         wv = hx.nb_enter(HWOFF)
         recv = [recv0, recv1, recv2, recv3] + [atab(fp, f"recv{o}")() for o in range(4, D.TP)]   # (past 4 ranks: from the table, not kernel arguments)
+        rbase = recv[rank]   # (this rank's receive buffer itself: tp_epoch_begin rebinds recv to the step's half)
         if fx.const_expr(part != "draft"):   # (C2 kt-lite) this CTA's start stamp, by hardware CTA index (not the rotated role)
             hx.lite_put(recv[rank] + i64(STOP_OFF + LITE_PAD) + i64(hx.opaque_s(fx.block_idx.x)) * 4)
         if fx.const_expr(draft_stamps and part == "draft"):   # (vLLM, measurement) the draft launch's start
@@ -434,7 +447,8 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
                 # shape (TRD rows, 128 experts top-3, the draft metadata) and its head input dh
                 target_layer(dict(S=sys.modules[__name__], fp=fp, cnt=cnt, scale=scale, tep=tep, rank=rank, ifp4=index_fp4, kvfp4=kv_fp4, kvrec=kv_rec,
                                      TR=TRD if DRS else TR, NL=NL, L0=seg_lo, LEND=seg_hi, DRS=DRS,
-                                     moe_ids="ids" if DRS else moe_ids, dh=ST.tptr(tp, "dh") if DRS else None, HWOFF=HWOFF), Ly)
+                                     moe_ids="ids" if DRS else moe_ids, dh=ST.tptr(tp, "dh") if DRS else None, HWOFF=HWOFF,
+                                     LST=layer_stamps, lsb=rbase), Ly)
         if fx.const_expr(part == "target"):   # the step's first launch ends with the head, sampling and verification
             if wv < 8:
                 t = hx.opaque_v(fx.thread_idx.x)
@@ -539,6 +553,12 @@ CRF_OFF = 1177600        # (B) plog: the compressor rows' new-key flags [parity]
 
 
 
+def _layer_stamp(E, Ly, part):
+    """(vLLM, measurement; plain python) this CTA's stamp of layer Ly's part `part` (LSTAMP_PAD): thread 0 only."""
+    hx.lite_put(E["lsb"] + i64(STOP_OFF + LSTAMP_PAD + part * D.CTAS * 4)
+                + (i64(Ly) * (LSTAMP_PARTS * D.CTAS) + i64(hx.opaque_s(hx.rot_bid()))) * 4)
+
+
 @ASTRewriter.transform
 def target_layer(E, Ly):
     """One target layer in the 16-wave CTA (hx.NB16): waves 0..7 run it as the 8-wave CTA did (layer_part 0: A .. the UG,
@@ -550,7 +570,10 @@ def target_layer(E, Ly):
     wv = hx.wave_s()
     TR, DRS = E["TR"], E.get("DRS", False)
     UD = E["moe_ids"] == "ids" and MS.udir_ok(TR, TR * (D.DRAFT_TOPK if DRS else FS.TOPK))
+    LST = E.get("LST", False)   # (vLLM, measurement: build(layer_stamps=True)) the main waves' thread 0 stamps each part
     if wv < 8:
+        if fx.const_expr(LST):
+            _layer_stamp(E, Ly, 0)
         layer_part(E, Ly, 0)
         if fx.const_expr(UD):   # (udir: a routed CTA woke them at its UG's entry, in part 0)
             b = hx.opaque_s(hx.rot_bid())
@@ -593,8 +616,13 @@ def target_layer(E, Ly):
             if (bk_ >= kv0_) & ((bk_ - kv0_) * 4 < TR):
                 layer_part(E, Ly, 3)
         hx.nb_park(E["HWOFF"], Ly - E["L0"] + 1)
+    if fx.const_expr(LST):   # (no clock read on the helper waves' path)
+        if wv < 8:
+            _layer_stamp(E, Ly, 1)
     layer_part(E, Ly, 1)
     if wv < 8:
+        if fx.const_expr(LST):
+            _layer_stamp(E, Ly, 2)
         layer_part(E, Ly, 2)
 
 
