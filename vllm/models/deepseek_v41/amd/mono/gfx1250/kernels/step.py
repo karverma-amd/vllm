@@ -69,9 +69,11 @@ RECV_HALF = D.RECV_SLOTS * D.TP_TG * 16 + D.RECV_TAIL   # bytes a parity half of
 STOP_OFF = 2 * RECV_HALF   # a receive buffer's STOP word, past the two halves (never zeroed a step: runner.STOP_OFF)
 LITE_PAD = 4096   # the kt-lite stamps (256 CTAs x 4 B) past the STOP word, in the receive buffer's slack (no peer writes there)
 # (vLLM, measurement: build(layer_stamps=True)) the layer stamps, past the kt-lite stamps in the same slack: i32
-# [layer 0 .. LAYERS + DRAFT_LAYERS][part][CTA role], the low 32 bits of the 100 MHz steady counter when thread 0 of the
-# CTA with that (rotated) role enters the layer's part 0 (A .. the UG), 1 (the routed down) and 2 (the push .. the end)
-LSTAMP_PAD, LSTAMP_PARTS = 8192, 3
+# [layer 0 .. LAYERS + DRAFT_LAYERS][point][CTA role], the low 32 bits of the 100 MHz steady counter when thread 0 of the
+# CTA with that (rotated) role reaches the layer's point 0 (its entry: A, kv, C, the index stages, D follow), 3 (before
+# E4: wo_a, wo_b and the attention's TP sum follow), 4 (past that sum: the FFN post, router, top-k and UG follow),
+# 1 (the routed down) and 2 (the push .. the layer's end); in time order 0, 3, 4, 1, 2
+LSTAMP_PAD, LSTAMP_PARTS = 8192, 5
 LSTAMP_BYTES = (D.LAYERS + D.DRAFT_LAYERS) * LSTAMP_PARTS * D.CTAS * 4
 assert LSTAMP_PAD >= LITE_PAD + 4 * D.CTAS and LSTAMP_PAD + LSTAMP_BYTES <= (2 << 20), "recv: layer stamps past the kt-lite ones, inside 2 MB"
 assert ES.LOOK_OFF >= ST.SOFF2 + 4096 and ES.LOOK_END == RECV_HALF   # (englook) its words past the tail's
@@ -1204,6 +1206,8 @@ def layer_part(E, Ly, part):
         pc0 = hx.getpc()
         if hx.unlikely((Ly == fx.Int32(L0)) & (b % L0_MID_ONE_IN == 0)):
             hx.code_prefetch_near(hx.opaque_v(fx.thread_idx.x), b, fptr(fp, "cyc") + i64(S.CODE_END_OFF + 8), L0_MID_KB, pc=pc0)
+    if fx.const_expr(E.get("LST", False)):   # (vLLM, measurement) this CTA's A .. D are behind it
+        _layer_stamp(E, Ly, 3)
     AS.stage_E4(cwith(c, **v3f, **v3e))   # (wo_a with the head sum in the CTA: no fold hop)
     AS.stage_F3(cwith(c, **v3f, NEF=AS.NWOA // 32))
     own3 = AS.tp3_push(cwith(c, ylds=sm + FLO + Y2L), par * 2, hx.epoch32(tep, Ly, 0))   # (S3 epz)
@@ -1219,6 +1223,8 @@ def layer_part(E, Ly, part):
                              comb=fptr(fp, "comb")), TR)
     AS.tp3_sum(cwith(c, ylds=sm + FLO + Y2L), par * 2, hx.epoch32(tep, Ly, 0), own3)   # (S3 epz)   # (the sum -> the owner's FFN post through LDS)
     hx.bar_lds()   # (nsw) LDS only: the puts to the peers need no local drain (the next publish drains them)
+    if fx.const_expr(E.get("LST", False)):   # (vLLM, measurement) the attention's output is summed over the ranks
+        _layer_stamp(E, Ly, 4)
     if fx.const_expr(not DRS):   # (anchor F) the code past here on a 256-byte boundary
         llvm.inline_asm(None, [], ".p2align 8", "", has_side_effects=True)
 
