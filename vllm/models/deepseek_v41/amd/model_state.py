@@ -159,6 +159,10 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
         seam = self._step_lean()
         return seam is not None and seam.fills_inputs()
 
+    def step_holds_output(self, input_batch: Any) -> bool:
+        seam = self._step_seam
+        return seam is not None and seam.holds_output(input_batch)
+
     def step_draft_tokens(self, input_batch: Any) -> torch.Tensor | None:
         seam = self._step_seam
         if seam is None or not seam.round or seam.served is not input_batch:

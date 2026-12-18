@@ -2820,7 +2820,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector.finalize_step()
         model_runner_output.ec_connector_output = ec_connector_output
 
-        if self.speculator is not None and self.kv_connector.requires_step_completion:
+        if self.speculator is not None and (
+            self.kv_connector.requires_step_completion
+            # (or the model asks for it: `ModelState.step_holds_output`)
+            or (step_drafts is None and self.model_state.step_holds_output(input_batch))
+        ):
             # The output copy was enqueued before the drafter's KV writes.
             async_output.wait_for_stream(self.main_stream)
 

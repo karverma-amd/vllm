@@ -55,6 +55,11 @@ CHECK_ENV = "VLLM_DSV41_MONO_CHECK"
 # Neither applies in check mode, where the regular forward reads all of them every step.
 TABLE_REUSE_ENV = "VLLM_DSV41_MONO_TABLE_REUSE"
 ROUND_ENV = "VLLM_DSV41_MONO_ROUND"
+# "1": a step the regular path served (a request's prefill, with the first drafts it draws) releases its tokens when
+# all of its GPU work is done, not while the drafts are still being drawn. The kernel's next step queues behind those
+# drafts either way, so the request ends when it did; its first token is later by the drafts' GPU time (about 2.5 ms
+# of TTFT) and the time from it to the second token shorter by the same. Off by default.
+HOLD_OUTPUT_ENV = "VLLM_DSV41_MONO_HOLD_OUTPUT"
 CHECK_MAP_ENV = "VLLM_DSV41_MONO_CHECK_MAP"  # prefix of each rank's address map (check mode)
 
 _draft: Any = None  # the DSpark model of this worker (a weak reference)
@@ -161,6 +166,7 @@ class StepSeam:
         self.check = os.environ.get(CHECK_ENV, "0") == "1"
         self.reuse_tables = os.environ.get(TABLE_REUSE_ENV, "0") == "1" and not self.check
         self.round = os.environ.get(ROUND_ENV, "0") == "1" and not self.check
+        self.hold_output = os.environ.get(HOLD_OUTPUT_ENV, "0") == "1"
         self._mapped: tuple | None = None  # (the runner's tables, vLLM's groups) -> the step's kernel tables (`_inputs`)
         # (ROUND) vLLM's request states of the step being prepared, and whether vLLM left the step's positions, input
         # ids, sequence lengths and lookback window to the preparation launch (the model state's `prepare_inputs`)
@@ -229,6 +235,16 @@ class StepSeam:
             return False
         self.batch = batch
         return True
+
+    def holds_output(self, input_batch) -> bool:
+        """Whether the regular path's step for `input_batch` releases its
+        tokens only once its GPU work, the drafts it draws included, is done
+        (`HOLD_OUTPUT_ENV`): while the kernel serves decode, for a batch it
+        did not serve."""
+        held = self.hold_output and self.off is None and self.served is not input_batch
+        if held:
+            logger.info_once("gfx1250 step: a regular step's tokens are released when its drafts are drawn.")
+        return held
 
     def _build(self) -> str | None:
         from vllm.v1.worker.gpu.spec_decode.utils import get_parallel_drafting_token_id
