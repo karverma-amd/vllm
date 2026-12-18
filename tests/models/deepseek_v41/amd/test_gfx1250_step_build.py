@@ -89,6 +89,21 @@ def test_the_two_packed_formats_are_two_builds():
         step.build(C.ROWS_PER_REQ, 0, part="draft", sources="test", kv_rec="fp4", kv_fp4=True)
 
 
+def test_the_routed_up_gate_activations_are_a_build_switch():
+    """`ug_fp4=False` keeps MXFP8 activations in the target's routed up / gate
+    GEMM (ROCm/ATOM #4542 reads MXFP4 there); the draft launch has no such path."""
+    fp4 = launcher_code_objects(build(C.ROWS_PER_REQ, "target")[0])[0]
+    launch, _ = step.build(
+        C.ROWS_PER_REQ, 0, part="target", sources="test", NL=C.NL, ndr=C.NDR,
+        trd=C.SPEC_TOKENS, kv_rec="fp8", ug_fp4=False,
+    )
+    launch(0, 0, 0, 0, 0, 1.0, 0, 0, 0, C.NL, 0)
+    (fp8,) = launcher_code_objects(launch)
+    assert fp8 != fp4 and Q.scratch_bytes(fp8) <= SCRATCH_BOUND["target"]
+    # the default again: a later build's trace is not left on the other setting
+    assert launcher_code_objects(build(C.ROWS_PER_REQ, "target", rank=1)[0])
+
+
 def test_the_start_stamps_are_past_the_stop_area():
     assert step.LITE_PAD >= R.STOP_WORDS * 4
 

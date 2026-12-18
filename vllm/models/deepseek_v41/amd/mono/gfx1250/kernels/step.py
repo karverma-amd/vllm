@@ -265,7 +265,7 @@ CODE_PF_KB = 160   # the target entry's L2 code prefetch: the layer loop's hot c
 
 
 def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sources="", moe_ids="ids", split=False,
-          index_fp4=False, kv_fp4=False, kv_rec=False):
+          index_fp4=False, kv_fp4=False, kv_rec=False, ug_fp4=True):
     """The step kernel for TR target rows (TR // 6 requests) and trd draft rows (5 a request); NL target layers (NL < 40
     and ndr 0: a bring-up / shadow build of the first layers only). part: "all" (one launch), or the step as two launches
     on one stream: "target" (entry, target layers, head, sampling, verification) then "draft" (draft context, metadata,
@@ -273,13 +273,16 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
     sources: the kernel sources' digest (the runner's atom.mono.plan.build_key.source_digest of this directory). Every
     parameter is in `keyed`, which the kernel and the launcher reference: all of them reach FlyDSL's JIT cache key (an edit to a helper
     the cache walk does not reach still rebuilds).
-    rotate: the launch's `rot` argument shifts the role index by whole clusters (`device.rot_bid`) and the target launch stamps each
-    CTA's start at LITE_OFF (the runner's rotation vote); without it `rot` is unread and the code is the hardware index's."""
+    ug_fp4: the target launch's routed up / gate GEMM reads MXFP4 activations (ROCm/ATOM #4542's q8T, the default); False
+    keeps MXFP8 activations there, as #4540's kernel and vLLM's regular path compute them."""
     assert part in ("all", "target", "draft")
     assert ES.look_ok(TR), TR   # (englook) the entry's Engram row pushes fit the receive half (every served width)
     kv_rec = {False: False, True: "fp8", "fp8": "fp8", "fp4": "fp4"}[kv_rec]   # vLLM's caches: fp8_ds_mla, or nvfp4_ds_mla
     assert not (kv_rec and kv_fp4), "kv_rec and kv_fp4 are two KV formats"
     keyed = (("TR", TR), ("rank", rank), ("NL", NL), ("ndr", ndr), ("trd", trd), ("part", part), ("sources", sources), ("moe_ids", moe_ids), ("split", split), ("index_fp4", index_fp4), ("kv_fp4", kv_fp4), ("kv_rec", kv_rec))
+    ug_fp4 = bool(ug_fp4)
+    if not ug_fp4:   # (keyed only off its default: the default build's key is unchanged)
+        keyed = keyed + (("ug_fp4", False),)
     L = smem_layout(TR)
     TPG = TR * 10 // 3
     stx = hx.stx_dev
@@ -294,6 +297,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
     def body(recv0: Int64, recv1: Int64, recv2: Int64, recv3: Int64, cnt: Int64, scale: fx.Float32, fp: Int64,
              tp: Int64, lo: fx.Int32, hi: fx.Int32, rot: fx.Int32):
         hx.ROT[0] = fx.Int32(rot)
+        MS.UG_FP4[0] = ug_fp4   # (trace-time: the body is traced at its first launch, after any other build's)
         # (16-wave CTA) waves 0..7 run the step as the 8-wave CTA did; the helpers 8..15 join only the layers' routed
         # down (target_layer). Every CTA barrier traced here is the main waves' named barrier (hx.bar, hx.NB16).
         hx.NB16 = True
