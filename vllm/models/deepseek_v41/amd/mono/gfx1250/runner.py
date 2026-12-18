@@ -83,7 +83,7 @@ UG_ACT_ENV = "VLLM_DSV41_MONO_UG_ACT"
 # into what ran after the target launch (vLLM's sampler outputs and state update), the draft launch, and what ran after
 # it (the next step's inputs and the preparation launch). A measurement build: the draft launch's code differs.
 GAP_ENV = "VLLM_DSV41_MONO_GAP"
-# A file prefix: every CTA stamps its entry to each layer's three parts (`step.build(layer_stamps=True)`), and one step
+# A file prefix: every CTA stamps five points of each layer (`step.build(layer_stamps=True)`), and one step
 # in `LSTAMP_EVERY` is appended to `<prefix>.rank<r>.bin` (`layer_stamp_record`): where a launch's time goes, layer by
 # layer. A measurement build: both launches' code differs, so their times are this build's.
 LAYER_STAMPS_ENV = "VLLM_DSV41_MONO_LAYER_STAMPS"

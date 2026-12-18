@@ -207,11 +207,11 @@ def test_the_receive_buffer_holds_the_start_stamps():
 
 def test_a_sampled_steps_layer_stamps_are_one_fixed_record():
     """`layer_profile.py` (the benchmark folder) reads these records."""
-    stamps = np.arange(43 * 3 * 256, dtype=np.int32).reshape(43, 3, 256)
+    stamps = np.arange(43 * 5 * 256, dtype=np.int32).reshape(43, 5, 256)
     rec = R.layer_stamp_record(512, 1 << 40, (1 << 40) + 226_300, (7, 9), stamps)
     head = np.frombuffer(rec[:72], dtype=np.int64)
-    assert head.tolist() == [R.LSTAMP_MAGIC, 512, 1 << 40, (1 << 40) + 226_300, 7, 9, 43, 3, 256]
-    assert np.array_equal(np.frombuffer(rec[72:], dtype=np.int32).reshape(43, 3, 256), stamps)
+    assert head.tolist() == [R.LSTAMP_MAGIC, 512, 1 << 40, (1 << 40) + 226_300, 7, 9, 43, 5, 256]
+    assert np.array_equal(np.frombuffer(rec[72:], dtype=np.int32).reshape(43, 5, 256), stamps)
     # without the draft launch's stamps (no GAP build) the pair is 0
     assert np.frombuffer(R.layer_stamp_record(1, 2, 3, None, stamps)[:72], dtype=np.int64)[4:6].tolist() == [0, 0]
     assert len(rec) == 72 + stamps.nbytes and R.LSTAMP_EVERY == 256
