@@ -217,6 +217,15 @@ def test_a_sampled_steps_layer_stamps_are_one_fixed_record():
     assert len(rec) == 72 + stamps.nbytes and R.LSTAMP_EVERY == 256
 
 
+def test_a_requests_first_steps_are_one_line():
+    # three steps: 2.5 ms and 4.0 ms apart, launches of 2.2 ms each
+    first = [(1_000_000, 2.2, 1_220_000), (1_250_000, 2.2, 1_470_000), (1_650_000, 2.2, 1_870_000)]
+    line = R.first_steps_line(first, 5)
+    assert "a request of 5 served steps, its first 3: periods 2.500 4.000 ms" in line
+    assert "target launches 2.200 2.200 2.200 ms" in line
+    assert "to the next one's start 0.300 1.800 ms" in line
+
+
 def test_compile_only_is_scoped(monkeypatch):
     monkeypatch.delenv("COMPILE_ONLY", raising=False)
     with pytest.raises(RuntimeError), R.compile_only():
