@@ -164,19 +164,22 @@ def layer_stamp_record(step: int, start: int, end: int, draft: tuple | None, sta
 FIRST_STEPS = 12  # (a GAP_ENV build) a request's first served steps whose times are logged when it ends
 
 
-def first_steps_line(first: list, steps: int) -> str:
+def first_steps_line(first: list, steps: int, queued_ms: float = 0.0) -> str:
     """A request's first served steps, `(target start, GPU ms, last exit)`
     each (100 MHz ticks): the periods between their target launches' starts,
     the launches, and the time from each launch's end to the next one's start.
     A short answer is a few steps long, so what its first steps cost over a
-    steady step is what its tokens a second lose."""
+    steady step is what its tokens a second lose. queued_ms: how long the
+    GPU still worked on what was queued before the request's first served
+    step (the regular path's step before it: its prefill and first drafts)."""
     starts = [s for s, _, _ in first]
     periods = " ".join(f"{(b - a) / 1e5:.3f}" for a, b in zip(starts, starts[1:]))
     gaps = " ".join(f"{(first[i + 1][0] - first[i][2]) / 1e5:.3f}" for i in range(len(first) - 1))
     launches = " ".join(f"{ms:.3f}" for _, ms, _ in first)
     return (
         f"a request of {steps} served steps, its first {len(first)}: periods {periods} ms; "
-        f"target launches {launches} ms; from a launch's end to the next one's start {gaps} ms"
+        f"target launches {launches} ms; from a launch's end to the next one's start {gaps} ms; "
+        f"the GPU finished the work queued before its first step {queued_ms:.3f} ms after that step arrived"
     )
 
 
@@ -425,6 +428,7 @@ class StepRunner:
         self._first_key: tuple | None = None  # (a GAP_ENV build) the request being served, its first steps, its steps
         self._first: list[tuple] = []
         self._first_n = 0
+        self._first_queued = 0.0
         self._vote = RotationVote(self.rank)
         if isinstance(self._rotation, int):
             self._vote.rot = self._rotation
@@ -871,8 +875,13 @@ class StepRunner:
         self._check_previous()
         if self._gap and tuple(req_ids) != self._first_key:  # (measurement) another request: the last one's first steps
             if len(self._first) > 1 and self.rank == 0:
-                logger.info("gfx1250 step: %s", first_steps_line(self._first, self._first_n))
+                logger.info("gfx1250 step: %s", first_steps_line(self._first, self._first_n, self._first_queued * 1e3))
             self._first_key, self._first, self._first_n = tuple(req_ids), [], 0
+            # what the regular path left queued on the GPU (the step before a request's first served one: its prefill
+            # and the drafts it drew): this step's launches would wait behind it anyway
+            t_queued = time.perf_counter()
+            torch.cuda.synchronize()
+            self._first_queued = time.perf_counter() - t_queued
         vote = self._vote
         if self._rotation == "vote":
             vote.begin(tuple(req_ids))
