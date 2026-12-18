@@ -76,7 +76,7 @@ def test_the_routed_experts_are_read_in_place_or_refused():
     e.w13_weight = torch.zeros(4, 2 * 768, D.HID // 2, dtype=torch.uint8)
     with pytest.raises(W.MonoUnsupported, match="w13_weight"):
         W.routed_experts(e, "flydsl", "flydsl")
-    assert W.ROUTED["mw13"][1] == (1280, 2560) and D.MOE_IPAD == 640
+    assert (W.ROUTED["mw13"][1], D.MOE_IPAD) == {4: ((1280, 2560), 640), 8: ((768, 2560), 384)}[D.TP]
 
 
 def test_the_shared_plane_holds_every_weight_byte_once():
