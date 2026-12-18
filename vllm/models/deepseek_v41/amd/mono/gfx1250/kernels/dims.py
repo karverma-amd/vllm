@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-# Ported from ROCm/ATOM e136fee24 (pull request 4540): atom/models/deepseek_v41/mono/gfx1250/kernels/dims.py
+# Ported from ROCm/ATOM c7217c23f (pull request 4542): atom/models/deepseek_v41/mono/gfx1250/kernels/dims.py
+# ruff: noqa
+# fmt: off
 """The step kernel's model and deployment dimensions, defined once (every kernel module takes its sizes from here).
 
 DeepSeek-V4.1-Flash, TP over ``TP`` ranks (the one place it is set, from the serving config's tensor_parallel_size: 4 or 8), DSpark with 5 draft tokens, at most 8 requests a step. Per-rank widths are the model's over
@@ -21,6 +23,14 @@ HC = 4  # mHC residual streams
 INDEX_HEADS, INDEX_DIM = 32, 128
 RMS_EPS = 1e-20  # rms_norm_eps
 
+# --- the DSpark draft -----------------------------------------------------------------------------------------------
+DRAFT_LAYERS = 3
+DRAFT_EXPERTS, DRAFT_TOPK = 128, 3
+DSPARK_W = 5  # draft tokens a request (a draft block's rows)
+
+# --- deployment -----------------------------------------------------------------------------------------------------
+
+
 # --- vLLM's caches -------------------------------------------------------------------------------------------------
 WINDOW = 128  # sliding_window
 REC = 576  # an fp8_ds_mla record's data bytes: NOPE e4m3 dims, then the 64 RoPE dims as bf16
@@ -31,13 +41,6 @@ REC_WIN_V41 = 528  # a V4.1 sliding-window record: 512 e4m3 dims (RoPE included)
 REC_MAIN_FP4 = 288  # an NVFP4 compressed record: 512 e2m1 dims (256 bytes, even dim low), then an e4m3 scale a 16 dims
 RCS = 64  # f32 words a position of a RoPE table (cos_sin_cache): 32 cos, then 32 sin
 RING = 8  # rows a request's compressor state ring holds: [kv 512 | score 512] f32 each
-
-# --- the DSpark draft -----------------------------------------------------------------------------------------------
-DRAFT_LAYERS = 3
-DRAFT_EXPERTS, DRAFT_TOPK = 128, 3
-DSPARK_W = 5  # draft tokens a request (a draft block's rows)
-
-# --- deployment -----------------------------------------------------------------------------------------------------
 
 
 def _deployment_tp() -> int:
@@ -59,20 +62,17 @@ MOE_I = MOE_INTER // TP  # expert intermediate columns a rank (TP4: 576)
 MOE_PAD_ALIGN = 128  # the production MoE pads a rank's share to a multiple of this (FusedMoE pad_align)
 MOE_IPAD = -(-MOE_I // MOE_PAD_ALIGN) * MOE_PAD_ALIGN  # MOE_I as the production MoE stores it, padded (the kernel reads its experts in place; TP4: 640, TP8: 384)
 VR = VOCAB // TP  # vocab rows a rank (TP4: 32320)
-# The widest step the serving config builds, in target rows (6 a request): the single source of every row-count-dependent size (receive buffer slices and tail, LDS
-# regions, scratch, flag areas, the request tables). A build with SERVE_MAX_ROWS <= 48 (8 requests) keeps every constant at its c1 value; rows.py and the kernels import it.
-SERVE_MAX_ROWS = 96   # (vLLM port) 8 requests of capacity: the constants of the c1 / c2 builds; vLLM serves one request a step
-
-MAX_REQ = 8 if SERVE_MAX_ROWS <= 48 else -(-SERVE_MAX_ROWS // 6)  # requests a step (c16: 16 for a 96-row serve config; every build with SERVE_MAX_ROWS <= 48 keeps 8: constants unchanged)
-ROWS_PER_REQ = DSPARK_W + 1  # target rows a request: the anchor + its drafts
-T_MAX = MAX_REQ * ROWS_PER_REQ  # 48 target rows (buffer / layout capacity)
-# tcom (i64 words; sample.COM_* / prep.py): the commit slots [COM_SLOT, +MAX_REQ), each request's first position [COM_FIRST, +MAX_REQ), the request count COM_REQ, the
-# launch's start stamp COM_T0, then the CTAs' exit stamps from COM_EXIT (c16: the old fixed 8 / 16 / 24 / 25 / 32 are these at MAX_REQ = 8, so a build with SERVE_MAX_ROWS <= 48 is unchanged)
+SERVE_MAX_ROWS = 48  # the widest step the host sizes for, in target rows (8 requests: the C1 build's constants)
+MAX_REQ = 8  # requests a step
+# tcom (i64 words; sample / prep.py): the commit slots [COM_SLOT, +MAX_REQ), each request's first position [COM_FIRST,
+# +MAX_REQ), the request count COM_REQ, the launch's start stamp COM_T0, then the CTAs' exit stamps from COM_EXIT
 COM_SLOT = 8
 COM_FIRST = COM_SLOT + MAX_REQ
 COM_REQ = COM_FIRST + MAX_REQ
 COM_T0 = COM_REQ + 1
 COM_EXIT = -(-(COM_T0 + 1) // 8) * 8
+ROWS_PER_REQ = DSPARK_W + 1  # target rows a request: the anchor + its drafts
+T_MAX = MAX_REQ * ROWS_PER_REQ  # 48 target rows (buffer / layout capacity)
 
 # --- the exchange ---------------------------------------------------------------------------------------------------
 TP_REGIONS = 4  # TP exchange regions of a receive half (each TP words slot: one per source rank)

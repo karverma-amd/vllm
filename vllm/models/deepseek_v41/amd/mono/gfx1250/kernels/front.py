@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-# Ported from ROCm/ATOM e136fee24 (pull request 4540): atom/models/deepseek_v41/mono/gfx1250/kernels/front.py
+# Ported from ROCm/ATOM c7217c23f (pull request 4542): atom/models/deepseek_v41/mono/gfx1250/kernels/front.py
 # ruff: noqa
 # fmt: off
 """The mHC front of the decode layer (FFN front and attention front, one copy of the code: front_any).
@@ -37,9 +37,7 @@ from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import dims as D
 from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import engram as ES
 from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import head as HF   # (x8pre) the head's MXFP8 quantization of xh
 from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels.attention import q8words, bf, cluster_sync, e8m0_of, inv_pow2, pack4, rsq, to_e4m3
-from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels.moe import sched_barrier, union_count, tkc_wait   # (tkc_wait: cN C1 tklane)
-from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels.rows import MRW, PASSES, TGx, rowoff
-from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels.rows import X8LS as X8LS_FN, X8RS, RSTR
+from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels.moe import sched_barrier, union_count
 
 T, H, NG, TG, CL, NE, TOPK = D.T_MAX, D.HID, 6, 8, D.CL, D.EXPERTS, D.TOPK
 
@@ -64,12 +62,6 @@ O_RED = O_X1 + 8 * CP * 2                 # f32 [8 waves][2 tiles][32 lanes][8]
 O_RSTD = O_RED + 8 * 2 * 32 * 8 * 4       # f32 [8]
 FRONT_LDS = O_RSTD + 64
 RK_BYTES = 8 * 4 * CP * 2                 # residual streams kept in LDS between fronts
-
-
-def _tok0(c, x):
-    """(c16, plain python) x + the entry front pass's token base (c["tok0"]: 48, 96 for TR > 48); x itself when 0 (no code)."""
-    k = c.get("tok0", 0)
-    return x if k == 0 else x + k
 
 
 def _stx(c, addr, val):
@@ -174,7 +166,7 @@ def front_A(c):
     g = b // CL
     p = b % CL
     c0 = p * COLS
-    tok = _tok0(c, g * TG + w)   # (c16) + the entry front pass's token base (tok0 = 48 j; 0: unchanged)
+    tok = g * TG + w
     seg2 = l < 8
     cs = [l * 8, 256 + fx.min(l, I32(7)) * 8]
     q = [hx.gload(c["pre"] + i64(tok * 4 + j) * 4, F32) for j in range(4)]
@@ -316,7 +308,7 @@ def front_C(c):
     if t < TG * 10:
         tok = t // 10
         gi = t % 10
-        row = _tok0(c, g * TG + tok)   # (c16) + the entry front pass's token base
+        row = g * TG + tok
         vs = [hx.lload(sm + O_XN + (tok * CP + gi * 32 + 8 * k) * 2, BF16, 8, align=16) for k in range(4)]
         vals = [vs[k][e].to(F32) for k in range(4) for e in range(8)]
         am = F32(0.0)
@@ -415,7 +407,7 @@ def front_E2(c):
     g = b // CL
     p = b % CL
     if (p == 0) & c["merge"]:
-        row = _tok0(c, g * TG + w)
+        row = g * TG + w
         ch, cl_, cs = [], [], []
         for i in range_constexpr(NCI):
             ci = l + 32 * i
@@ -467,7 +459,7 @@ def front_E2(c):
             _stx(c, c["wts"] + i64(row * TOPK + l) * 4, swv * frcp(fx.max(wsum, F32(1e-20))) * F32(1.5))
     if p == 1:
         # Sinkhorn, lane-parallel: CTA p=1, wave w = token w, lane e%16 = comb element (r = e/4, cc = e%4)
-        row = _tok0(c, g * TG + w)
+        row = g * TG + w
         lm = l % 25
         sacc = F32(0.0)
         for qq in range_constexpr(CL):
@@ -636,22 +628,8 @@ def _score(lg):
 GL_OFF = 8192            # (past the owner post's 4096 + 2 KB sums: the gate rows land during the owner post) LDS: the CTA's EPR gate rows (bf16, row stride GL_STR), after a 4 KB reduction scratch
 GL_STR = H * 2 + 16
 XN_OFF = GL_OFF + EPR * GL_STR   # LDS: the rows' normed x (bf16 [TR][GL_STR / 2]) when the router normalizes x1 itself
-RS_OFF = 2048                    # LDS: per (wave, row) square sums, then per row rstd (TR > 16: rs_off(TR), past the scores' 32-row stride)
-
-
-XN_ROWS_MAX = 24   # (c16) router_v2's XN rows held in LDS at once (SELFN): TR*GL_STR + XN_OFF must stay below RKEEP / HWOFF; past it 16-row groups
-
-
-def rs_off(TR):
-    if TR > 48:   # 128 * RSTR(TR) = GL_OFF (the gate rows) from TR 49: the sums past the XN rows (16-row groups)
-        return XN_OFF + 16 * GL_STR
-    return 2048 if TR <= 16 else 4096 if TR <= 32 else 128 * RSTR(TR)   # TR > 32: past the scores' 32 x RSTR words = 128 x RSTR BYTES (was 32 x RSTR: words used as bytes, the square sums sat inside the scores and were overwritten)
+RS_OFF = 2048                    # LDS: per (wave, row) square sums, then per row rstd
 KW = H // 32 // 8        # 20 K steps of 32 a wave
-
-
-def _tp8p(c):
-    """(cN-tp8port-1216, plain python at trace time) the TP8-c1 port bitmask of this segment (SegPlan.tp8p): 1 pk4, 2 dmg, 4 rgnt; 0 where the key is absent."""
-    return int(c["tp8p"]) if "tp8p" in c else 0
 
 
 @ASTRewriter.transform
@@ -663,8 +641,7 @@ def router_gate_pre(c):
     EPR_ = -(-NE_ // NRC)
     e0 = (b - RCTA0) * EPR_
     q = [t, t + 256, fx.min(t + 512, I32(NCHUNK - 1))]
-    RGNT = bool(_tp8p(c) & 4)   # (tp8port rgnt, TP8 278e021c2) the gate rows (single use, each router CTA owns its rows) non-temporal: cache policy only
-    G = [[hx.gload(c["gate"] + i64(fx.min(e0 + e, I32(NE_ - 1)) * H + q[j] * 8) * 2, BF16, 8, align=16, nt=RGNT) for j in range(3)] for e in range(EPR_)]
+    G = [[hx.gload(c["gate"] + i64(fx.min(e0 + e, I32(NE_ - 1)) * H + q[j] * 8) * 2, BF16, 8, align=16, nt=True) for j in range(3)] for e in range(EPR_)]
     for e in range_constexpr(EPR_):
         for j in range_constexpr(3):
             hx.lstore(sm + GL_OFF + e * GL_STR + q[j] * 16, G[e][j], align=16)
@@ -683,12 +660,10 @@ def wait_own3(base, o0, o1, o2, tag):
     p2 = hx.peek(a2)
     bad = ((p0[1] != tag) | (p1[1] != tag) | (p2[1] != tag)).select(I32(1), I32(0))
     rn = I32(0)
-    st_ = I32(0)   # (cN stopcold)
-    while (bad != 0) & (t0 < I64((hx.BACKOFF_POLL_ITERS if hx.WIDE_STEP else hx.POLL_ITERS))) & (st_ == I32(0)):   # (the cold branch below makes a round ~15 us: bound by BACKOFF_POLL_ITERS on the wide steps)
+    while (bad != 0) & (t0 < I64(hx.POLL_ITERS)):
         t0 = t0 + I64(1)
         hx.s_sleep(4)
         rn = rn + 1
-        st_ = hx.stop_cold(st_, rn, hx.SITE_OWN3)
         if hx.unlikely(rn > I32(hx.BACKOFF_ROUNDS)):
             for _ in range_constexpr(4):
                 hx.s_sleep(127)
@@ -696,7 +671,6 @@ def wait_own3(base, o0, o1, o2, tag):
         p1 = hx.peek(a1)
         p2 = hx.peek(a2)
         bad = ((p0[1] != tag) | (p1[1] != tag) | (p2[1] != tag)).select(I32(1), I32(0))
-    hx.poll_fail_w((bad != 0) & (st_ == I32(0)), hx.SITE_OWN3)
 
 
 @ASTRewriter.transform
@@ -710,7 +684,7 @@ def router_v2(c, TR):
     e0 = (b - RCTA0) * EPR_
     q = [t, t + 256, fx.min(t + 512, I32(NCHUNK - 1))]
     if fx.const_expr("gate_pre" not in c):
-        G = [[hx.gload(c["gate"] + i64(fx.min(e0 + e, I32(NE_ - 1)) * H + q[j] * 8) * 2, BF16, 8, align=16, nt=bool(_tp8p(c) & 4)) for j in range(3)] for e in range(EPR_)]   # (tp8port rgnt)
+        G = [[hx.gload(c["gate"] + i64(fx.min(e0 + e, I32(NE_ - 1)) * H + q[j] * 8) * 2, BF16, 8, align=16, nt=True) for j in range(3)] for e in range(EPR_)]
     SELFN = "x1g" in c   # (v2) normalize x1 here (TileRT: the router reads x and computes the rms itself)
     if fx.const_expr("gate_pre" not in c):
         for e in range_constexpr(EPR_):
@@ -727,7 +701,7 @@ def router_v2(c, TR):
             else:
                 hx.wait_count(c["x8pub"], c.get("x8n", FRONT_CTAS), 11)
         hx.bar()
-    if fx.const_expr(SELFN and TR <= XN_ROWS_MAX):
+    if fx.const_expr(SELFN):
         # (rnf) the rms norm weight folded into the gate rows (gate' = bf16(nw * gate), weight prep): the raw x1 rows
         # straight into the XN slots, each (wave, row) square sum alongside; the rstd scales the dot at the end (no
         # normalize pass, no rstd pass: 2 barriers fewer)
@@ -747,71 +721,28 @@ def router_v2(c, TR):
             for o in range_constexpr(5):
                 s = s + s.shuffle_xor(16 >> o, 32)
             if l == 0:
-                hx.lstore(sm + rs_off(TR) + (w * RSTR(TR) + r_) * 4, s)
+                hx.lstore(sm + RS_OFF + (w * 8 + r_) * 4, s)
             for j in range_constexpr(3):
                 hx.lstore(sm + XN_OFF + r_ * GL_STR + q[j] * 16, XR[j], align=16)
         hx.bar()
     am = fx.min(l % 16, I32(EPR_ - 1))        # A row (expert; rows past EPR_ repeat the last: their outputs unused)
     bn = fx.min(l % 16, I32(TR - 1))          # B row (token)
     kh = (l // 16) * 16
-    MTR = (TR + 15) // 16                     # (c4) 16-token WMMA N groups: rows 16.. of TR > 16 were never computed (lanes l >= 16 stored the experts 8..15 into their slots: garbage scores, c4 12-03)
-    if fx.const_expr(SELFN and TR > XN_ROWS_MAX):
-        # (c16) TR > 24: the rows' normed x1 do not fit the LDS at once (TR x GL_STR past RKEEP / the helpers' words, c16 12-04):
-        # 16-row groups (one WMMA N group each) through XN rows 0..15, the same per-(wave, row) square sums and the same dots
-        v3 = t + 512 < NCHUNK
-        accs = [fx.Vector.filled(8, 0.0, F32) for _ in range(MTR)]
-        for mi in range_constexpr(MTR):
-            nr = min(16, TR - 16 * mi)
-            XA = [[hx.gload(c["x1g"] + i64((16 * mi + r_) * H + q[j] * 8) * 2, BF16, 8, align=16) for j in range(3)] for r_ in range(nr)]
-            for r_ in range_constexpr(nr):
-                XR = XA[r_]
-                s = F32(0.0)
-                for j in range_constexpr(3):
-                    sj = F32(0.0)
-                    for e in range_constexpr(8):
-                        xf = XR[j][e].to(F32)
-                        sj = sj + xf * xf
-                    if fx.const_expr(j == 2):
-                        sj = v3.select(sj, F32(0.0))
-                    s = s + sj
-                for o in range_constexpr(5):
-                    s = s + s.shuffle_xor(16 >> o, 32)
-                if l == 0:
-                    hx.lstore(sm + rs_off(TR) + (w * RSTR(TR) + 16 * mi + r_) * 4, s)
-                for j in range_constexpr(3):
-                    hx.lstore(sm + XN_OFF + r_ * GL_STR + q[j] * 16, XR[j], align=16)
-            hx.bar()
-            for ks in range_constexpr(KW):
-                k0 = (w * KW + ks) * 32 + kh
-                av = hx.lload(sm + GL_OFF + am * GL_STR + k0 * 2, BF16, 16, align=16)
-                bv = hx.lload(sm + XN_OFF + fx.min(l % 16, I32(nr - 1)) * GL_STR + k0 * 2, BF16, 16, align=16)
-                accs[mi] = hx.wmma_bf16(av, bv, accs[mi])
-            hx.bar()   # (the next group's XN rows overwrite this one's)
-        for mi in range_constexpr(MTR):
-            if (l < 16) & (l + 16 * mi < TR):
-                for i in range_constexpr(EPR_):
-                    hx.lstore(sm + ((w * EPR_ + i) * RSTR(TR) + l + 16 * mi) * 4, accs[mi][i])
-    PK4 = bool(_tp8p(c) & 1) and SELFN and (KW % 2 == 0) and (EPR_ <= 4) and (TR <= 8)   # (tp8port pk4, TP8 0f7f7effb; build-time bool)
-    if fx.const_expr(MTR == 1 and PK4 and not (SELFN and TR > XN_ROWS_MAX)):
-        # (pk4) the K loop on 4 independent accumulators over HALF the K steps: the 16 x 16 WMMA tile's A rows 0..3 / 4..7 and B columns 0..7 / 8..15
-        # carry the two K halves (lane groups), so block (0, 0) holds K half 0 of rows 0..3 x tokens 0..7 and block (1, 1) K half 1 of the same
-        # (rows 4..7 x tokens 8..15 read the same data): lane t < 8 sums its acc[e] + lane t + 8's acc[4 + e]. Class B: the f32 accumulation ORDER differs.
+    PK = SELFN and (KW % 2 == 0) and (EPR_ <= 4) and (TR <= 8)
+    if fx.const_expr(PK):
         HKW = KW // 2
         ga = ((l % 16) // 4) % 2                       # A row group: step ks (0) or ks + HKW (1)
         gb = (l % 16) // 8                             # B column group
         am4 = fx.min(l % 4, I32(EPR_ - 1))
         bn8 = fx.min(l % 8, I32(TR - 1))
-        accs4 = [fx.Vector.filled(8, 0.0, F32) for _ in range(4)]
+        accs = [fx.Vector.filled(8, 0.0, F32) for _ in range(4)]
         for ks in range_constexpr(HKW):
             k0 = (w * KW + ks) * 32 + kh
             av = hx.lload(sm + GL_OFF + am4 * GL_STR + (k0 + ga * (HKW * 32)) * 2, BF16, 16, align=16)
             bv = hx.lload(sm + XN_OFF + bn8 * GL_STR + (k0 + gb * (HKW * 32)) * 2, BF16, 16, align=16)
-            accs4[ks % 4] = hx.wmma_bf16(av, bv, accs4[ks % 4])
-        acc4 = [(accs4[0][i] + accs4[1][i] + accs4[2][i] + accs4[3][i]) + (accs4[0][4 + i] + accs4[1][4 + i] + accs4[2][4 + i] + accs4[3][4 + i]).shuffle_xor(8, 32) for i in range(4)]
-        if (l < TR):
-            for i in range_constexpr(EPR_):
-                hx.lstore(sm + ((w * EPR_ + i) * RSTR(TR) + l) * 4, acc4[i])
-    if fx.const_expr(MTR == 1 and not PK4 and not (SELFN and TR > XN_ROWS_MAX)):
+            accs[ks % 4] = hx.wmma_bf16(av, bv, accs[ks % 4])
+        acc = [(accs[0][i] + accs[1][i] + accs[2][i] + accs[3][i]) + (accs[0][4 + i] + accs[1][4 + i] + accs[2][4 + i] + accs[3][4 + i]).shuffle_xor(8, 32) for i in range(4)]   # lane t < 8: block (0,0) acc[e] + block (1,1) acc[4+e] of lane t + 8
+    else:
         acc = fx.Vector.filled(8, 0.0, F32)
         for ks in range_constexpr(KW):
             k0 = (w * KW + ks) * 32 + kh
@@ -821,45 +752,25 @@ def router_v2(c, TR):
             else:
                 bv = hx.gload(c["xn"] + i64(bn * H + k0) * 2, BF16, 16, align=16)
             acc = hx.wmma_bf16(av, bv, acc)
-        # lane l < 16: token l, experts 0..7 in acc[0..7]
-        if (l < TR):
-            for i in range_constexpr(EPR_):
-                hx.lstore(sm + ((w * EPR_ + i) * RSTR(TR) + l) * 4, acc[i])
-    if fx.const_expr(MTR != 1 and not (SELFN and TR > XN_ROWS_MAX)):
-        accs = [fx.Vector.filled(8, 0.0, F32) for _ in range(MTR)]
-        for ks in range_constexpr(KW):
-            k0 = (w * KW + ks) * 32 + kh
-            av = hx.lload(sm + GL_OFF + am * GL_STR + k0 * 2, BF16, 16, align=16)
-            for mi in range_constexpr(MTR):
-                bnm = fx.min(l % 16 + 16 * mi, I32(TR - 1))
-                if fx.const_expr(SELFN):
-                    bv = hx.lload(sm + XN_OFF + bnm * GL_STR + k0 * 2, BF16, 16, align=16)
-                else:
-                    bv = hx.gload(c["xn"] + i64(bnm * H + k0) * 2, BF16, 16, align=16)
-                accs[mi] = hx.wmma_bf16(av, bv, accs[mi])
-        for mi in range_constexpr(MTR):   # lane l < 16: token l + 16 mi, experts 0..7 in accs[mi][0..7]
-            if (l < 16) & (l + 16 * mi < TR):
-                for i in range_constexpr(EPR_):
-                    hx.lstore(sm + ((w * EPR_ + i) * RSTR(TR) + l + 16 * mi) * 4, accs[mi][i])
+    # lane l < 16: token l, experts 0..7 in acc[0..7]
+    if (l < TR):
+        for i in range_constexpr(EPR_):
+            hx.lstore(sm + ((w * EPR_ + i) * 8 + l) * 4, acc[i])
     hx.bar()
-    for rnd_ in range_constexpr((TR * EPR_ + 255) // 256):   # (c16) TR > 64: TR x EPR_ (row, expert) outputs exceed the 256 threads: one round a 256 (row 64.. had no score words: the top-k CTA polled them to the timeout)
-        tt_ = t
-        if fx.const_expr(rnd_ > 0):
-            tt_ = t + 256 * rnd_
-        if tt_ < TR * EPR_:
-            r_ = tt_ // EPR_
-            e = tt_ % EPR_
-            s = F32(0.0)
+    if t < TR * EPR_:
+        r_ = t // EPR_
+        e = t % EPR_
+        s = F32(0.0)
+        for ww in range_constexpr(8):
+            s = s + hx.lload(sm + ((ww * EPR_ + e) * 8 + r_) * 4, F32)
+        if fx.const_expr(SELFN):   # (rnf) the row's rstd (the 8 waves' square sums, the same order as before)
+            ss = F32(0.0)
             for ww in range_constexpr(8):
-                s = s + hx.lload(sm + ((ww * EPR_ + e) * RSTR(TR) + r_) * 4, F32)
-            if fx.const_expr(SELFN):   # (rnf) the row's rstd (the 8 waves' square sums, the same order as before)
-                ss = F32(0.0)
-                for ww in range_constexpr(8):
-                    ss = ss + hx.lload(sm + rs_off(TR) + (ww * RSTR(TR) + r_) * 4, F32)
-                s = s * rsq(ss * F32(1.0 / H) + F32(c["norm_eps"]))
-            sc = _score(bf(s).to(F32))
-            if e0 + e < NE_:   # (the draft's 128 experts: 2 a CTA, the CTAs past them none)
-                hx.put(c["scores"] + i64(r_ * NE_ + e0 + e) * 8, sc.bitcast(I32), c["tag"])
+                ss = ss + hx.lload(sm + RS_OFF + (ww * 8 + r_) * 4, F32)
+            s = s * rsq(ss * F32(1.0 / H) + F32(c["norm_eps"]))
+        sc = _score(bf(s).to(F32))
+        if e0 + e < NE_:   # (the draft's 128 experts: 2 a CTA, the CTAs past them none)
+            hx.put(c["scores"] + i64(r_ * NE_ + e0 + e) * 8, sc.bitcast(I32), c["tag"])
     if fx.const_expr("rflag" in c):   # (RFLAG) the CTA's scores landed -> its one LL flag (the top-k polls the 96 flags)
         if fx.const_expr(TR * EPR_ > 32):
             hx.wait_storecnt0()
@@ -868,394 +779,6 @@ def router_v2(c, TR):
             hx.wait_storecnt0()
             if l == 0:
                 hx.put(c["rflag"] + i64(b - RCTA0) * 8, I32(0), c["tag"])
-
-
-def router_v3_ok(TR, ne=NE):
-    """router_v3 serves the SELFN steps past XN_ROWS_MAX rows (the c16 wide path), where its tasks fit the router CTAs (MTR x ceil(NE / EGN) <= NRC)."""
-    mtr = (TR + 15) // 16
-    egn = 16 if mtr * (-(-ne // 16)) <= NRC else 32
-    return TR > XN_ROWS_MAX and mtr * (-(-ne // egn)) <= NRC
-
-
-@ASTRewriter.transform
-def _rv3_sumsq(c, mi, TR, q, RSS, w, l, v3):
-    """router_v3's prologue as it was: the group's 16 rows' square sums, a row at a time (its 3 loads, then their sums)."""
-    for r_ in range_constexpr(16):   # (the rows of the group; rows past TR repeat the last: their sums / outputs are not used)
-        rowi = fx.min(16 * mi + r_, I32(TR - 1))
-        XR = [hx.gload(c["x1g"] + i64(rowi * H + q[j] * 8) * 2, BF16, 8, align=16) for j in range(3)]
-        s = F32(0.0)
-        for j in range_constexpr(3):
-            sj = F32(0.0)
-            for e in range_constexpr(8):
-                xf = XR[j][e].to(F32)
-                sj = sj + xf * xf
-            if fx.const_expr(j == 2):
-                sj = v3.select(sj, F32(0.0))
-            s = s + sj
-        for o in range_constexpr(5):
-            s = s + s.shuffle_xor(16 >> o, 32)
-        if l == 0:
-            hx.lstore(RSS + (w * 16 + r_) * 4, s)
-
-
-RPF_D = 4   # (router-union rpf) rows of x1 loads in flight ahead of the row being summed
-
-
-def _rpf_fence():
-    """(rpf) an empty side-effecting inline asm: the machine scheduler moves no memory op across it (gfx950 12-08: sched_barrier(0)
-    did not stop the VGPR-pressure sink of early loads back to their use, and added DPP-hazard nops). Emits no instruction."""
-    llvm.inline_asm(None, [], "", "", has_side_effects=True)
-
-
-@ASTRewriter.transform
-def _rv3_sumsq_pf(c, mi, TR, q, RSS, w, l, v3):
-    """(router-union rpf) _rv3_sumsq with the row loads RPF_D rows ahead (ATT sta_att72 TR72: the prologue was ~48 %% of router_v3's
-    time -- 16 serial load round trips, one a row). The same rows, the same per-row arithmetic in the same order (lane chunk sums,
-    the j == 2 select, the xor butterfly, one LDS word a (wave, row)): bit-identical square sums."""
-    def ld(r_):
-        rowi = fx.min(16 * mi + r_, I32(TR - 1))
-        return [hx.gload(c["x1g"] + i64(rowi * H + q[j] * 8) * 2, BF16, 8, align=16) for j in range(3)]
-    fl = [ld(r_) for r_ in range(RPF_D)]
-    _rpf_fence()
-    for r_ in range_constexpr(16):
-        XR = fl[0]
-        fl = fl[1:] + ([ld(r_ + RPF_D)] if r_ + RPF_D < 16 else [])
-        _rpf_fence()   # pin row r_ + RPF_D's loads before row r_'s math (the scheduler must not sink them back to their use)
-        s = F32(0.0)
-        for j in range_constexpr(3):
-            sj = F32(0.0)
-            for e in range_constexpr(8):
-                xf = XR[j][e].to(F32)
-                sj = sj + xf * xf
-            if fx.const_expr(j == 2):
-                sj = v3.select(sj, F32(0.0))
-            s = s + sj
-        for o in range_constexpr(5):
-            s = s + s.shuffle_xor(16 >> o, 32)
-        if l == 0:
-            hx.lstore(RSS + (w * 16 + r_) * 4, s)
-
-
-@ASTRewriter.transform
-def router_v3(c, TR):
-    """(cN, wide steps TR > XN_ROWS_MAX) router_v2's work spread over CTAs by (16-row group, expert group) instead of one CTA looping the
-    row groups: task j = b - RCTA0 of the NRC router CTAs = (mi = j // NEG, eg = j % NEG): rows 16 mi .. + 15 and experts EGN eg .. + EGN - 1
-    (EGN 16: the whole WMMA M tile used, was 4 real experts of 16; EGN 32 = two M tiles when 24 x MTR tasks would not fit the 96 CTAs, TR > 64). One CTA
-    = one group's latency (~10 us) whatever TR (router_v2: MTR groups in series, 31 / 42 / 53 us at TR 48 / 60 / 72).
-    BIT-IDENTICAL to router_v2: every (row, expert) output is the same chain -- wave w's K segment [640 w, 640 w + 640) as 20 bf16 WMMA 16x16x32 steps in
-    order (A = the (folded) gate rows, B = the raw x1 rows, f32 accumulate), the 8 wave partials summed in wave order from 0.0, times the rstd
-    (the 8 per-wave square sums, same lane chunks / butterfly, summed in wave order), one bf16 rounding, the same score; element results of a WMMA do not
-    depend on the other rows / experts of the tile. The operands come straight from global (no LDS staging: the gate rows of the CTA's experts and the
-    16 rows' x1 would not fit both whole), 5 K steps in flight a group, the next group's loads issued before this group's WMMAs.
-    c: as router_v2 (x1g, gate [NE][H] folded, scores, tag, pflag / ptag, rflag optional)."""
-    t, b, w, l, sm = c["t"], c["b"], c["w"], c["l"], c["sm"]
-    NE_ = c.get("ne", NE)
-    MTR = (TR + 15) // 16
-    EGN = 16 if MTR * (-(-NE_ // 16)) <= NRC else 32
-    NEG = -(-NE_ // EGN)
-    NMT = EGN // 16
-    assert MTR * NEG <= NRC, (TR, MTR, NEG)
-    jr = b - RCTA0
-    eg = jr % NEG
-    mi = jr // NEG
-    live = mi < MTR
-    ex0 = eg * EGN
-    SCR = sm + GL_OFF                       # LDS [wave 8][EGN][16 rows] f32 partials, then the per-(wave, row) square sums
-    RSS = SCR + 8 * EGN * 16 * 4
-    q = [t, t + 256, fx.min(t + 512, I32(NCHUNK - 1))]
-    ipf(16, nl=31)
-    if live:
-        RTRS = "rtrs" in c   # (cN-stk10-rtr) rstd from the owners' part2 [25] partials; the first gate group before the flag wait
-        kh = (l // 16) * 16
-        brow = fx.min(16 * mi + l % 16, I32(TR - 1))
-        arow = [fx.min(ex0 + 16 * mt + l % 16, I32(NE_ - 1)) for mt in range(NMT)]
-        accs = [fx.Vector.filled(8, 0.0, F32) for _ in range(NMT)]
-        NGP = 5                                # K steps in flight a group
-        assert KW % NGP == 0
-
-        def ld_a(g):   # the gate rows' (A) operands of group g: independent of x1
-            ops = []
-            for s_ in range_constexpr(NGP):
-                k0 = (w * KW + g * NGP + s_) * 32 + kh
-                ops.append([hx.gload(c["gate"] + i64(arow[mt] * H + k0) * 2, BF16, 16, align=16) for mt in range(NMT)])
-            return ops
-
-        def ld_b(g):   # the x1 rows' (B) operands of group g
-            return [hx.gload(c["x1g"] + i64(brow * H + (w * KW + g * NGP + s_) * 32 + kh) * 2, BF16, 16, align=16) for s_ in range(NGP)]
-
-        def ld_group(g):
-            avs_g = ld_a(g)
-            bvs_g = ld_b(g)
-            return [(avs_g[s_], bvs_g[s_]) for s_ in range(NGP)]
-        if fx.const_expr(RTRS):
-            assert "pflag" in c, "rtrs needs the owners' flag form"
-            av0 = ld_a(0)   # (rtrs) group 0's gate loads under the flag wait below (they do not depend on x1)
-        if fx.const_expr("pflag" in c):   # (ffnf P1) each lane waits for its own 3 owners' flags (the square-sum chunks)
-            hx.bar()
-            if fx.const_expr(not RTRS):
-                wait_own3(c["pflag"], q[0] // 4, q[1] // 4, q[2] // 4, c["ptag"])
-            hx.wait_flags(c["pflag"] + i64(20 * w) * 8, 20, c["ptag"], 0, l, 13, backoff=True)   # (this wave's K segment: owners 20 w .. 20 w + 19, columns 640 w ..)
-        else:
-            if t == 0:
-                hx.wait_count(c["postcnt"], 160, 11)
-            hx.bar()
-        if fx.const_expr(RTRS):
-            # (rtrs) the 8 waves' segments together are all 160 owners: past this barrier every owner's pflag was seen. An owner stores its
-            # part2 [25] (stx_dev, agent scope) before its wait_storecnt0 + CTA barrier + pflag put (ffn_post_owner's tail; the helper
-            # waves' passes: their drain + tag before the main waves' drain), so the partials are complete; loaded at agent scope (no WGP$ line).
-            hx.bar()
-            pvr = []
-            for rr_ in range_constexpr(2):   # wave w: rows w and w + 8 of the group (rows past TR repeat the last, as the GEMM's B rows)
-                wrow = fx.min(16 * mi + w + 8 * rr_, I32(TR - 1))
-                pvr.append([hx.gload(c["part2"] + i64(((l + 32 * k) * MRW(TR) + wrow) * 32 + 25) * 4, F32, scope="agent") for k in range(NOWN // 32)])
-            cur = [(av0[s_], bv_) for s_, bv_ in enumerate(ld_b(0))]
-        else:
-            v3 = t + 512 < NCHUNK
-            if fx.const_expr("rpf" in c):   # (router-union rpf: the lflags switch RPFSW; both prologues in the ELF)
-                if c["rpfon"]:
-                    _rv3_sumsq_pf(c, mi, TR, q, RSS, w, l, v3)
-                else:
-                    _rv3_sumsq(c, mi, TR, q, RSS, w, l, v3)
-            if fx.const_expr("rpf" not in c):
-                _rv3_sumsq(c, mi, TR, q, RSS, w, l, v3)
-            cur = ld_group(0)
-        for g in range_constexpr(KW // NGP):
-            nxt = ld_group(g + 1) if g + 1 < KW // NGP else None
-            for s_ in range_constexpr(NGP):
-                avs, bv = cur[s_]
-                for mt in range_constexpr(NMT):
-                    accs[mt] = hx.wmma_bf16(avs[mt], bv, accs[mt])
-            cur = nxt
-        if fx.const_expr(RTRS):   # (rtrs) the rows' rstd as x8_self derives it: the 160 partials summed in owner order (5 a lane, then the xor butterfly), rsq(s / H + eps)
-            for rr_ in range_constexpr(2):
-                sq = F32(0.0)
-                for k in range_constexpr(NOWN // 32):
-                    sq = sq + pvr[rr_][k]
-                for o in range_constexpr(5):
-                    sq = sq + sq.shuffle_xor(16 >> o, 32)
-                if l == 0:
-                    hx.lstore(RSS + (w + 8 * rr_) * 4, rsq(sq * F32(1.0 / H) + F32(c["norm_eps"])))
-        for mt in range_constexpr(NMT):   # lanes < 16: experts 0..7 of the tile for row l, lanes >= 16: experts 8..15 for row l - 16
-            for i in range_constexpr(8):
-                hx.lstore(SCR + (((w * EGN + 16 * mt + (l // 16) * 8 + i) * 16) + l % 16) * 4, accs[mt][i])
-        hx.bar()
-        for rnd_ in range_constexpr(EGN // 16):   # 16 rows x EGN experts outputs, 256 threads a round
-            tt_ = t + 256 * rnd_
-            r_ = tt_ // EGN
-            e = tt_ % EGN
-            s = F32(0.0)
-            for ww in range_constexpr(8):
-                s = s + hx.lload(SCR + (((ww * EGN + e) * 16) + r_) * 4, F32)
-            if fx.const_expr(RTRS):
-                s = s * hx.lload(RSS + r_ * 4, F32)   # (rtrs) the row's rstd, stored above
-            else:
-                ss = F32(0.0)
-                for ww in range_constexpr(8):
-                    ss = ss + hx.lload(RSS + (ww * 16 + r_) * 4, F32)
-                s = s * rsq(ss * F32(1.0 / H) + F32(c["norm_eps"]))
-            sc = _score(bf(s).to(F32))
-            if (16 * mi + r_ < TR) & (ex0 + e < NE_):
-                hx.put(c["scores"] + i64((16 * mi + r_) * NE_ + ex0 + e) * 8, sc.bitcast(I32), c["tag"])
-    if fx.const_expr("rflag" in c):   # (RFLAG) the CTA's scores landed -> its one LL flag (idle CTAs flag too: the top-k polls all NRC)
-        hx.wait_storecnt0()
-        hx.bar()
-        if w == 0:
-            hx.wait_storecnt0()
-            if l == 0:
-                hx.put(c["rflag"] + i64(b - RCTA0) * 8, I32(0), c["tag"])
-
-
-# ---- (router-union e) router_v3's GEMM spread over more CTAs: tasks (row group mi, 32-expert group eg, K half kp)
-RKS_EGN = 32                  # experts a task (two 16-expert WMMA M tiles): wave w runs tile w % 2 of K segment 4 kp + w // 2
-RKS_NEG = NE // RKS_EGN       # 12 expert groups
-RKS_EXCL_TK = 12              # top-k CTAs TKCTA .. TKCTA + 11 (PASSES(96)): no router task (their top-k must not wait their mix)
-RKS_UNIT = 512 * 32           # bytes a task pair's K-half-1 partials take in the rks buffer: 512 outputs x 2 b128 units {d, tag, d, tag}
-RKS_PAIRS = 6 * RKS_NEG       # the widest step's task pairs (TR96: 6 row groups); past their units: one 64-byte ready-flag slot a pair
-RKS_BYTES = RKS_PAIRS * (RKS_UNIT + 64)   # (buffers.py allocates this)
-RKS_HINT_TICKS = 2000000      # the ready flag's wait: a hint (20 ms at 100 MHz, as moe.RFLAG_HINT_TICKS), then the words' tag wait
-
-
-def rks_tasks(TR):
-    """(plain python) the spread router's task count: MTR x 12 expert groups x 2 K halves (TR 66: 120, TR 96: 144)."""
-    return ((TR + 15) // 16) * RKS_NEG * 2
-
-
-def rks_ctas():
-    """(plain python) the CTAs that take a spread router task, in task order: the 96 router CTAs, then the owners past the
-    x8 publishers (b % 40 == 0), the top-k CTAs and the shared CTAs (144 ..): 96 + 128 = 224 slots."""
-    own = [b for b in range(144) if b % 40 != 0 and not (TKCTA <= b < TKCTA + RKS_EXCL_TK)]
-    return list(range(RCTA0, RCTA0 + NRC)) + own
-
-
-def rks_ok(TR):
-    """The spread router serves the router_v3 widths whose tasks fit the slots."""
-    return router_v3_ok(TR) and rks_tasks(TR) <= len(rks_ctas())
-
-
-def _rks_slot(b):
-    """(traced, CTA-uniform) CTA b's task slot in rks_ctas() order, -1 when it takes none."""
-    ex = (b > I32(0)).select(I32(1), I32(0)) + (b > I32(40)).select(I32(1), I32(0)) + (b > I32(80)).select(I32(1), I32(0)) \
-        + (b > I32(120)).select(I32(1), I32(0))
-    tk = fx.min(fx.max(b - I32(TKCTA), I32(0)), I32(RKS_EXCL_TK))
-    own_ok = (b < I32(144)) & ((b % I32(40)) != I32(0)) & ((b < I32(TKCTA)) | (b >= I32(TKCTA + RKS_EXCL_TK)))
-    j_own = I32(NRC) + b - ex - tk
-    return (b >= I32(RCTA0)).select(b - I32(RCTA0), own_ok.select(j_own, I32(-1)))
-
-
-assert [j for j in range(len(rks_ctas()))] == list(range(len(rks_ctas())))
-for _j, _b in enumerate(rks_ctas()):   # (the traced slot formula, checked here in plain python)
-    _ex = (_b > 0) + (_b > 40) + (_b > 80) + (_b > 120)
-    _tk = min(max(_b - TKCTA, 0), RKS_EXCL_TK)
-    assert (_b - RCTA0 if _b >= RCTA0 else NRC + _b - _ex - _tk) == _j, (_b, _j)
-
-
-@ASTRewriter.transform
-def router_v3s(c, TR):
-    """(router-union e, width gate wg_rks) router_v3's GEMM over up to 224 CTAs: task j (rks_ctas order) = pair j // 2 = (mi, eg)
-    (rows 16 mi .., experts 32 eg ..) and K half kp = j % 2; wave w runs ONE 20-step WMMA chain: M tile w % 2 of K segment
-    sg = 4 kp + w // 2 (the chain of router_v3's wave sg for that tile, step for step: the same operands, order and f32
-    accumulator). The K-half-1 CTA publishes its 4 segments' partials (each output's 4 floats as two b128 SCOPE_SYS
-    units {d, tag, d, tag}); the K-half-0 CTA computes the rows' square sums as router_v3 does (same lane chunks, butterfly,
-    wave order), takes the remote partials (8-byte tagged peeks, re-polled together, bounded) and sums the 8 segments in
-    segment order from 0.0, times the rstd, one bf16 rounding, the score, the put -- BIT-IDENTICAL to router_v3 / router_v2
-    (every (row, expert) output is the same chain and the same sums: a WMMA element does not depend on the tile's other rows /
-    experts). The gate's first K group is issued before the owner-flag waits (the gate does not depend on x1). An owner CTA's
-    task runs after its own post (and before its mix_owner_g: the mix is off the critical path); the WGP$ is dropped after the
-    waits (x1 is rewritten every layer at the same addresses and an owner CTA may hold an older line).
-    c: t b w l sm gate x1g scores tag pflag ptag norm_eps rks (the K-half partials buffer, RKS_UNIT a pair)."""
-    t, b, w, l, sm = c["t"], c["b"], c["w"], c["l"], c["sm"]
-    assert c.get("ne", NE) == NE and "pflag" in c and rks_ok(TR), TR
-    MTR = (TR + 15) // 16
-    EGN = RKS_EGN
-    j = _rks_slot(b)
-    kp = j % 2
-    pr = j // 2
-    live = (j >= I32(0)) & (pr < I32(MTR * RKS_NEG))
-    mi = pr // RKS_NEG
-    eg = pr % RKS_NEG
-    ex0 = eg * EGN
-    mt = w % 2
-    sl = w // 2
-    sg = kp * 4 + sl
-    SCR = sm + GL_OFF                       # LDS [4 local segments][EGN][16 rows] f32 partials (8 KB), then the per-(wave, row) square sums
-    RSS = SCR + 4 * EGN * 16 * 4
-    q = [t, t + 256, fx.min(t + 512, I32(NCHUNK - 1))]
-    if live:
-        kh = (l // 16) * 16
-        brow = fx.min(16 * mi + l % 16, I32(TR - 1))
-        arow = fx.min(ex0 + 16 * mt + l % 16, I32(NE - 1))
-        NGP = 5
-        assert KW % NGP == 0
-        a0 = [hx.gload(c["gate"] + i64(arow * H + (sg * KW + s_) * 32 + kh) * 2, BF16, 16, align=16) for s_ in range(NGP)]   # (no x1 dependence: before the waits)
-        hx.bar()   # (an owner CTA: its post's LDS reads done before this task's LDS writes)
-        hx.wait_flags(c["pflag"] + i64(20 * sg) * 8, 20, c["ptag"], 0, l, 13, backoff=True)   # (this wave's K segment: owners 20 sg ..)
-        if kp == 0:   # (the square sums read every column: each lane's own 3 owners)
-            wait_own3(c["pflag"], q[0] // 4, q[1] // 4, q[2] // 4, c["ptag"])
-        hx.bar()
-        if t < 32:
-            hx.acquire_se()
-        hx.bar()
-
-        def ld_b(g):
-            return [hx.gload(c["x1g"] + i64(brow * H + (sg * KW + g * NGP + s_) * 32 + kh) * 2, BF16, 16, align=16) for s_ in range(NGP)]
-
-        def ld_a(g):
-            return [hx.gload(c["gate"] + i64(arow * H + (sg * KW + g * NGP + s_) * 32 + kh) * 2, BF16, 16, align=16) for s_ in range(NGP)]
-        acc = fx.Vector.filled(8, 0.0, F32)
-        ca, cb = a0, ld_b(0)
-        for g in range_constexpr(KW // NGP):
-            if fx.const_expr(g + 1 < KW // NGP):
-                na, nb = ld_a(g + 1), ld_b(g + 1)
-            for s_ in range_constexpr(NGP):
-                acc = hx.wmma_bf16(ca[s_], cb[s_], acc)
-            if fx.const_expr(g + 1 < KW // NGP):
-                ca, cb = na, nb
-        for i in range_constexpr(8):   # lanes < 16: experts 0..7 of the tile for row l, lanes >= 16: experts 8..15 for row l - 16 (router_v3's slots, local segment sl)
-            hx.lstore(SCR + (((sl * EGN + 16 * mt + (l // 16) * 8 + i) * 16) + l % 16) * 4, acc[i])
-        if kp == 0:
-            v3 = t + 512 < NCHUNK
-            for r_ in range_constexpr(16):   # router_v3's square sums, unchanged
-                rowi = fx.min(16 * mi + r_, I32(TR - 1))
-                XR = [hx.gload(c["x1g"] + i64(rowi * H + q[j_] * 8) * 2, BF16, 8, align=16) for j_ in range(3)]
-                s = F32(0.0)
-                for j_ in range_constexpr(3):
-                    sj = F32(0.0)
-                    for e in range_constexpr(8):
-                        xf = XR[j_][e].to(F32)
-                        sj = sj + xf * xf
-                    if fx.const_expr(j_ == 2):
-                        sj = v3.select(sj, F32(0.0))
-                    s = s + sj
-                for o in range_constexpr(5):
-                    s = s + s.shuffle_xor(16 >> o, 32)
-                if l == 0:
-                    hx.lstore(RSS + (w * 16 + r_) * 4, s)
-        hx.bar()
-        ub = c["rks"] + i64(pr) * RKS_UNIT
-        fla = c["rks"] + i64(RKS_PAIRS * RKS_UNIT) + i64(pr) * 64   # the pair's ready flag (one LL word, 64 B apart)
-        if kp == 1:   # publish: output tt = (row r_, expert e) -> its 4 segment partials as two {d, tag, d, tag} units, then ONE ready flag
-            for rnd_ in range_constexpr(EGN // 16):
-                tt_ = t + 256 * rnd_
-                r_ = tt_ // EGN
-                e = tt_ % EGN
-                pv = [hx.lload(SCR + (((s4 * EGN + e) * 16) + r_) * 4, F32).bitcast(I32) for s4 in range(4)]
-                hx.put2_b128(ub + i64(tt_) * 32, pv[0], pv[1], c["tag"])
-                hx.put2_b128(ub + i64(tt_) * 32 + i64(16), pv[2], pv[3], c["tag"])
-            hx.wait_storecnt0()   # (every wave's partial units acknowledged before the flag: the rflag order)
-            hx.bar()
-            if w == 0:
-                hx.wait_storecnt0()
-                if l == 0:
-                    hx.put(fla, I32(0), c["tag"])
-        else:
-            # ONE lane polls the pair's ready flag (wave 0 lane 0; no CTA x 256-lane polling) -- a HINT only, as rfhint: bounded by
-            # RKS_HINT_TICKS (20 ms), past it counted (hint_miss) and NOT a failure; the other waves wait at the LDS barrier. Then every
-            # thread reads its partial words once; their own tags are the proof (a bounded tag wait, the failure path at SITE_RKS)
-            if w == 0:
-                if l == 0:
-                    ft0 = hx.clock()
-                    fst = I32(0)
-                    fg = hx.peek(fla)
-                    while (fg[1] != c["tag"]) & (hx.clock() - ft0 < fx.Int64(RKS_HINT_TICKS)) & (fst == I32(0)):
-                        hx.s_sleep(1)
-                        fst = hx._stop_due(fst, ft0, hx.SITE_RKS)
-                        fg = hx.peek(fla)
-                    hx.hint_miss((fg[1] != c["tag"]) & (fst == I32(0)))
-            hx.bar_lds()
-            NRD = EGN // 16
-            ads = [ub + i64(t + 256 * rnd_) * 32 + i64(8 * k_) for rnd_ in range(NRD) for k_ in range(4)]
-            pg = [hx.peek(a_) for a_ in ads]
-            bad = I32(0)
-            for k_ in range_constexpr(4 * NRD):
-                bad = bad | (pg[k_][1] != c["tag"]).select(I32(1), I32(0))
-            st_ = I32(0)   # (cN stopcold)
-            if hx.unlikely(bad != 0):   # (cold: after a seen flag the units are acknowledged; after a missed hint the words' own tag wait)
-                t1 = I64(0)
-                while (bad != 0) & (t1 < I64(hx.poll_bound())) & (st_ == I32(0)):
-                    t1 = t1 + I64(1)
-                    hx.s_sleep(4)
-                    st_ = hx.stop_cold64(st_, t1, hx.SITE_RKS)
-                    pg = [hx.peek(a_) for a_ in ads]
-                    bad = I32(0)
-                    for k_ in range_constexpr(4 * NRD):
-                        bad = bad | (pg[k_][1] != c["tag"]).select(I32(1), I32(0))
-            hx.poll_fail_w((bad != 0) & (st_ == I32(0)), hx.SITE_RKS)
-            for rnd_ in range_constexpr(NRD):
-                tt_ = t + 256 * rnd_
-                r_ = tt_ // EGN
-                e = tt_ % EGN
-                s = F32(0.0)
-                for s4 in range_constexpr(4):   # segments 0..3 (this CTA), then 4..7 (the K-half-1 CTA): router_v3's wave order
-                    s = s + hx.lload(SCR + (((s4 * EGN + e) * 16) + r_) * 4, F32)
-                for s4 in range_constexpr(4):
-                    s = s + pg[rnd_ * 4 + s4][0].bitcast(F32)
-                ss = F32(0.0)
-                for ww in range_constexpr(8):
-                    ss = ss + hx.lload(RSS + (ww * 16 + r_) * 4, F32)
-                s = s * rsq(ss * F32(1.0 / H) + F32(c["norm_eps"]))
-                sc = _score(bf(s).to(F32))
-                if (16 * mi + r_ < TR) & (ex0 + e < NE):
-                    hx.put(c["scores"] + i64((16 * mi + r_) * NE + ex0 + e) * 8, sc.bitcast(I32), c["tag"])
 
 
 @ASTRewriter.transform
@@ -1267,16 +790,13 @@ def scores_batch(base, tag, NI=NI):
     bad = I32(0)
     for i in range_constexpr(NI):
         bad = bad | (pg[i][1] != tag).select(I32(1), I32(0))
-    st_ = I32(0)   # (cN stopcold)
-    while (bad != 0) & (t0 < I64(hx.poll_bound())) & (st_ == I32(0)):
+    while (bad != 0) & (t0 < I64(hx.POLL_ITERS)):
         t0 = t0 + I64(1)
         hx.s_sleep(1)
-        st_ = hx.stop_cold64(st_, t0, hx.SITE_SCORES)
         pg = [hx.peek(base + i64(256 * i)) for i in range(NI)]
         bad = I32(0)
         for i in range_constexpr(NI):
             bad = bad | (pg[i][1] != tag).select(I32(1), I32(0))
-    hx.poll_fail_w((bad != 0) & (st_ == I32(0)), hx.SITE_SCORES)
     return [pg[i][0] for i in range(NI)]
 
 
@@ -1330,48 +850,48 @@ def topk_v3(c, TR, pid_off, wts_off, write_ids):
     NE_ = c.get("ne", NE)
     NI_ = NE_ // 32
     TOPK_ = c.get("ktop", TOPK)
-    tkp = c.get("tk_pass", None)   # (one pass on this CTA: the top-k passes run on PASSES(TR) CTAs)
-    for p_ in range_constexpr(0 if tkp is None else tkp, PASSES(TR) if tkp is None else tkp + 1):   # (c2) row = w + 8 p_: the second pass (TR > 8) on waves w < TR - 8; one pass: as c1 (tk_pass: that pass only)
-        row = rowoff(w, p_)
-        if row < TR:
-            bias = c["bias"] if "bias" in c else [hx.gload(c["gbias"] + i64(l + 32 * i) * 4, F32) for i in range(NI_)]
-            ipf(16, nl=31)   # (the top-k and the union after it)
-            sw = scores_batch(c["scores"] + i64(row * NE_ + l) * 8, c["tag"], NI_)
-            ks = []
-            for i in range_constexpr(NI_):
-                sc = sw[i].bitcast(F32)
-                u = (sc + bias[i]).bitcast(I32)
-                ks.append((((u >> 31) != 0).select(u ^ I32(0x7FFFFFFF), u), I32(NE_ - 1) - (l + 32 * i), sc))
-            lst = _sort_desc64(ks)[:TOPK_]
-            wl = F32(0.0)
-            sel = I32(0)
-            psc = F32(0.0)
-            for r in range_constexpr(TOPK_):
-                h0 = lst[0]
-                bk = _wmax64(h0)
-                win = _k64(h0[0], h0[1]) == _k64(bk[0], bk[1])
-                wl = wl + win.select(h0[2], F32(0.0))   # (the lane's own picks in pick order: topk_v2's sum order)
-                sel = (l == r).select(I32(NE_ - 1) - bk[1], sel)
-                psc = (l == r).select(bk[2], psc)
-                n = TOPK_ - r - 1   # entries a lane may still need (TOPK_ <= NI_: 6 of 12, the draft's 3 of 4)
-                lst = [tuple(win.select(lst[j + 1][q], lst[j][q]) for q in range(3)) for j in range(n)]
-            for o in range_constexpr(5):
-                if fx.const_expr(o < 4):
-                    wl = wl + xdpp(wl.bitcast(I32), 8 >> o).bitcast(F32)
-                else:
-                    wl = wl + shx(wl.bitcast(I32), 16).bitcast(F32)
-            if l < TOPK_:
-                wfin = psc * frcp(fx.max(wl, F32(1e-20))) * F32(1.5)
-                if fx.const_expr("tkpub" in c):   # (rtk) the top-k CTA: pick (row, l) -> one 16-byte pair of LL words
-                    if fx.const_expr(hx.WIDE_STEP):   # (borrow b128) wide steps: the pair as one b128 SCOPE_SYS store (same 16 B; topk_take's 8-byte peeks unchanged); TR <= 8 keeps put2
-                        hx.put2_b128(c["tkpub"] + i64(row * TOPK_ + l) * 16, sel, wfin.bitcast(I32), c["tag"])
-                    else:
-                        hx.put2(c["tkpub"] + i64(row * TOPK_ + l) * 16, sel, wfin.bitcast(I32), c["tag"])
-                hx.lstore(sm + wts_off + (row * TOPK_ + l) * 4, wfin)
-                if fx.const_expr(write_ids):
-                    hx.lstore(sm + pid_off + (row * TOPK_ + l) * 4, sel)
-                if fx.const_expr("ucnt" in c):   # (the union's lists initialized before: moe.union_init)
-                    union_count(sm, row * TOPK_ + l, sel)
+    if w < TR:
+        row = w
+        bias = c["bias"] if "bias" in c else [hx.gload(c["gbias"] + i64(l + 32 * i) * 4, F32) for i in range(NI_)]
+        ipf(16, nl=31)   # (the top-k and the union after it)
+        sw = scores_batch(c["scores"] + i64(row * NE_ + l) * 8, c["tag"], NI_)
+        ks = []
+        for i in range_constexpr(NI_):
+            sc = sw[i].bitcast(F32)
+            u = (sc + bias[i]).bitcast(I32)
+            ks.append((((u >> 31) != 0).select(u ^ I32(0x7FFFFFFF), u), I32(NE_ - 1) - (l + 32 * i), sc))
+        lst = _sort_desc64(ks)[:TOPK_]
+        wl = F32(0.0)
+        sel = I32(0)
+        psc = F32(0.0)
+        for r in range_constexpr(TOPK_):
+            h0 = lst[0]
+            bk = _wmax64(h0)
+            win = _k64(h0[0], h0[1]) == _k64(bk[0], bk[1])
+            wl = wl + win.select(h0[2], F32(0.0))   # (the lane's own picks in pick order: topk_v2's sum order)
+            sel = (l == r).select(I32(NE_ - 1) - bk[1], sel)
+            psc = (l == r).select(bk[2], psc)
+            n = TOPK_ - r - 1   # entries a lane may still need (TOPK_ <= NI_: 6 of 12, the draft's 3 of 4)
+            lst = [tuple(win.select(lst[j + 1][q], lst[j][q]) for q in range(3)) for j in range(n)]
+        for o in range_constexpr(5):
+            if fx.const_expr(o < 4):
+                wl = wl + xdpp(wl.bitcast(I32), 8 >> o).bitcast(F32)
+            else:
+                wl = wl + shx(wl.bitcast(I32), 16).bitcast(F32)
+        if l < TOPK_:
+            wfin = psc * frcp(fx.max(wl, F32(1e-20))) * F32(1.5)
+            if fx.const_expr("tkpub" in c):   # (rtk) the top-k CTA: pick (row, l) -> one 16-byte pair of LL words
+                hx.put2(c["tkpub"] + i64(row * TOPK_ + l) * 16, sel, wfin.bitcast(I32), c["tag"])
+            if fx.const_expr("tkgrp" in c):   # (tkpr) the row's wave publishes its picks to the 8 copies itself (no LDS round trip, no CTA barrier)
+                pvg = fx.Vector.from_elements([sel, c["tag"], wfin.bitcast(I32), c["tag"]], fx.Int32)
+                for cp in range_constexpr(8):
+                    hx.gstore_b128_dev(c["tkgrp"] + i64(cp * 640) + i64(row * TOPK_ + l) * 16, pvg)
+            hx.lstore(sm + wts_off + (row * TOPK_ + l) * 4, wfin)
+            if fx.const_expr(write_ids):
+                hx.lstore(sm + pid_off + (row * TOPK_ + l) * 4, sel)
+            if fx.const_expr("ucnt" in c):   # (the union's lists initialized before: moe.union_init)
+                union_count(sm, row * TOPK_ + l, sel)
+
 
 
 @ASTRewriter.transform
@@ -1382,38 +902,22 @@ def topk_take(c, NP, pid_off, wts_off):
     peeks issued together and re-polled together (one round trip a poll), as wait_flags. The same ids / weights / counts
     as its own topk_v3 (bit for bit), without its 96 score flags, 12 score words a lane and selection."""
     w, l, sm = c["w"], c["l"], c["sm"]
-    if fx.const_expr("tk8" in c):   # (router-union c, width gate wg_tk8) every wave takes its share: pick p = l + 32 (w + 8 k)
-        _topk_take8(c, NP, pid_off, wts_off)
-    if fx.const_expr("tk8" not in c):
-        _topk_take0(c, NP, pid_off, wts_off)
-
-
-@ASTRewriter.transform
-def _topk_take0(c, NP, pid_off, wts_off):
-    """topk_take's wave-0 take (the code as it was)."""
-    tk_ = hx.hang_tag(c["tag"], hx.SITE_TOPK_TAKE)   # (cN hangsite, diagnostic)
-    w, l, sm = c["w"], c["l"], c["sm"]
     if w == 0:
         K = (NP + 31) // 32
         ad = [c["tkpub"] + i64(fx.min(l + 32 * k, I32(NP - 1))) * 16 for k in range(K)]
         ipf(16, nl=31)   # (the union and the UG after it)
         t0 = I64(0)
-        if fx.const_expr("tkc" in c):   # (cN C1 tklane) lane 0 waits the copy's arrival counter; the words below are then read once (the poll: a fallback)
-            tkc_wait(c)
         pg = [hx.peek(ad[k]) for k in range(K)] + [hx.peek(ad[k] + i64(8)) for k in range(K)]
         bad = I32(0)
         for k in range_constexpr(2 * K):
-            bad = bad | (pg[k][1] != tk_).select(I32(1), I32(0))
-        st_ = I32(0)   # (cN stopcold)
-        while (bad != 0) & (t0 < I64(hx.poll_bound())) & (st_ == I32(0)):
+            bad = bad | (pg[k][1] != c["tag"]).select(I32(1), I32(0))
+        while (bad != 0) & (t0 < I64(hx.POLL_ITERS)):
             t0 = t0 + I64(1)
             hx.s_sleep(1)
-            st_ = hx.stop_cold64(st_, t0, hx.SITE_TOPK_TAKE)
             pg = [hx.peek(ad[k]) for k in range(K)] + [hx.peek(ad[k] + i64(8)) for k in range(K)]
             bad = I32(0)
             for k in range_constexpr(2 * K):
-                bad = bad | (pg[k][1] != tk_).select(I32(1), I32(0))
-        hx.poll_fail_w((bad != 0) & (st_ == I32(0)), hx.SITE_TOPK_TAKE)
+                bad = bad | (pg[k][1] != c["tag"]).select(I32(1), I32(0))
         for k in range_constexpr(K):
             p = l + 32 * k
             if p < NP:
@@ -1422,48 +926,6 @@ def _topk_take0(c, NP, pid_off, wts_off):
                 union_count(sm, p, pg[k][0])
 
 
-
-
-@ASTRewriter.transform
-def _topk_take8(c, NP, pid_off, wts_off):
-    """(router-union c, wg_tk8) topk_take with the union count over the CTA's 8 waves: wave 0 polls the NP published picks exactly as
-    the wave-0 take does (the same peeks, bound and site: no more polling lanes than today) and stores ids / weights to O_PID / O_WTS;
-    after a CTA barrier wave w's lane l counts picks p = l + 32 (w + 8 k) into the union (union_count: LDS atomics), reading the ids
-    from LDS (TR96: 3 counts a lane, was 18 serial on wave 0). Same values: O_CNT is order-free and the arrival-ordered list slots
-    (O_LST) are not read on the union-direct path (uni_pick ranks by pick order from O_PID ballots); the caller's barrier before the
-    UG orders every wave's counts before uni_masks reads them."""
-    tk_ = hx.hang_tag(c["tag"], hx.SITE_TOPK_TAKE)   # (cN hangsite, diagnostic: as _topk_take0)
-    w, l, sm = c["w"], c["l"], c["sm"]
-    if w == 0:
-        K = (NP + 31) // 32
-        ad = [c["tkpub"] + i64(fx.min(l + 32 * k, I32(NP - 1))) * 16 for k in range(K)]
-        t0 = I64(0)
-        if fx.const_expr("tkc" in c):   # (cN C1 tklane, as _topk_take0)
-            tkc_wait(c)
-        pg = [hx.peek(ad[k]) for k in range(K)] + [hx.peek(ad[k] + i64(8)) for k in range(K)]
-        bad = I32(0)
-        for k in range_constexpr(2 * K):
-            bad = bad | (pg[k][1] != tk_).select(I32(1), I32(0))
-        st_ = I32(0)   # (cN stopcold, as _topk_take0)
-        while (bad != 0) & (t0 < I64(hx.poll_bound())) & (st_ == I32(0)):
-            t0 = t0 + I64(1)
-            hx.s_sleep(1)
-            st_ = hx.stop_cold64(st_, t0, hx.SITE_TOPK_TAKE)
-            pg = [hx.peek(ad[k]) for k in range(K)] + [hx.peek(ad[k] + i64(8)) for k in range(K)]
-            bad = I32(0)
-            for k in range_constexpr(2 * K):
-                bad = bad | (pg[k][1] != tk_).select(I32(1), I32(0))
-        hx.poll_fail_w((bad != 0) & (st_ == I32(0)), hx.SITE_TOPK_TAKE)
-        for k in range_constexpr(K):
-            p = l + 32 * k
-            if p < NP:
-                hx.lstore(sm + pid_off + p * 4, pg[k][0])
-                hx.lstore(sm + wts_off + p * 4, pg[K + k][0])
-    hx.bar_lds()   # (wave 0's O_PID stores -> every wave's counts)
-    for k in range_constexpr((NP + 255) // 256):
-        p = l + 32 * (w + 8 * k)
-        if p < NP:
-            union_count(sm, p, hx.lload(sm + pid_off + p * 4, I32))
 
 
 # ==============================================================================================================
@@ -1491,17 +953,6 @@ NMIX = 24
 OC = 32                 # cols an owner (fx-v3: 160 owners x 32 cols, the wo_b / TP slices)
 NOWN = 160              # the column owners
 RQO = 140000            # LDS: the owner's R'' [TR][4][20] f32 (past the router's LDS: the router CTAs run their mix after it)
-
-
-def KVO(TR):
-    """ffn_post_owner's LDS: the Engram value row (bf16 a thread) past the gate words [TGx(TR) rows][4] f32 at 6144."""
-    return 6144 + 16 * TGx(TR)
-
-
-def BQ(TR):
-    """ffn_post_owner's LDS: the bf16 row tile's offset past the R'' tile [TR][4][OC] f32 (c1: 4384; below it the tile
-    of 8 rows is 4096 B)."""
-    return 4384 if TR <= 8 else TR * 512 + 288
 
 
 def _demb_col(c, r, cc):
@@ -1533,114 +984,14 @@ def post_loads(c, TR):
     return _post_loads(c["R"], c["pre"], c["post"], c["comb"], r, cc)
 
 
-def _ps_trow(c):
-    """(band-wide d2 postsplit; plain python) _post_body's row-thread index: c["t"] minus the helper waves' offset c["toff"] (256) when present."""
-    if "toff" in c:
-        return c["t"] - I32(c["toff"])
-    return c["t"]
-
-
-def PS_TAG(TR):
-    """(band-wide d2 postsplit) LDS offset (from the post's sm = lds base + FRONT_LDS_OFF) of the split's 9 tag words: [0] the main waves' 'y2 in LDS'
-    tag, [1 + hw] helper wave hw's 'my passes stored' tag. Past the owner's bf16 row tile (RQO + BQ + TR x 4 x OC x 2), 64-aligned."""
-    return -(-(RQO + BQ(TR) + TR * 4 * OC * 2) // 64) * 64
-
-
 @ASTRewriter.transform
-def _ps_wait(a, tag):
-    """(band-wide d2 postsplit) wait for the LDS tag word at a (bounded rounds, s_sleep, no clock): the helpers' 'y2 ready', the main waves' 'helpers done'."""
-    n = I64(0)
-    while (hx.lload(a, I32, scope="workgroup") != tag) & (n < I64(hx.park_iters())):
-        hx.s_sleep(1)
-        n = n + I64(1)
-
-
-@ASTRewriter.transform
-def ps_put(a, tag, l):
-    """(band-wide d2 postsplit) this wave's LDS stores (and, by the caller's s_wait_storecnt 0, its global stores) before it: lane 0 posts tag at a."""
-    hx.fence_release("workgroup")
-    if l == 0:
-        hx.lstore(a, tag, scope="workgroup")
-
-
-def PS_TAGF(TR):
-    """(d2b postsplit of the FFN post) LDS offset (from the post's sm) of its own 9 tag words, past d2's (PS_TAG): [0] the main waves' 'y1 in LDS'
-    tag, [1 + hw] helper wave hw's 'my passes stored' tag. Separate from d2's words (the attention post at the layer's tail)."""
-    return PS_TAG(TR) + 64
-
-
-def _psf_bar_mark(c):
-    """(d2b, plain python, trace time) remember the traced barrier count at the start of a split section (c's own key; no device code)."""
-    c["_psfbar"] = hx.bar_count()
-
-
-def _psf_bar_none(c, who):
-    """(d2b, plain python, build-time assertion) no CTA barrier traced since _psf_bar_mark(c): between the 'y1 ready' tag and the 8 done tags
-    neither the main waves (their even passes) nor the helpers (their odd passes) may reach a barrier -- the helpers join no MB / cluster
-    barrier of part 0 (they are where nb_park was), so one there would wait the other side's tag forever (integrate-hangfix 12-07)."""
-    n = hx.bar_count() - c["_psfbar"]
-    assert n == 0, ("postsplitf: %d barrier(s) traced inside the %s split section" % (n, who))
-
-
-@ASTRewriter.transform
-def _psf_wait(a, tag, k):
-    """(d2b) wait for the LDS tag word at a: bounded (park_iters rounds, s_sleep 1, no clock: a helper wave's loop as nb_park); ran out = a failed
-    step (STOP + site SITE_PSF, extra k = the word's index), not a silent release. One lane a word (LDS only: no global poll)."""
-    n = I64(0)
-    while (hx.lload(a, I32, scope="workgroup") != tag) & (n < I64(hx.park_iters())):
-        hx.s_sleep(1)
-        n = n + I64(1)
-    hx.poll_fail_w(n >= I64(hx.park_iters()), hx.SITE_PSF, k)
-
-
-@ASTRewriter.transform
-def _eng_pub(c, TR, p):
-    """(cN fixc3 C3b, YF_ENGFP_MIN) pass p's half of the Engram gate in an Engram layer's attention post, ahead of the passes: _post_body's R' of
-    (row 8 p + t // OC, col) -- the same loads and the same fma chain as _post_body's (no draft entry, no postsplit helpers: the main waves'
-    t) -- and its Engram part up to the partials: the kv fetch (engram.eng_fetch / the local engkv), the 12 partial sums over the owner's 32
-    cols (wave w = row), stored to engp (row 8 p + w: every pass its own rows). No flag, no wait here: ffn_post_owner publishes ONE flag after
-    all passes and waits ONCE; _post_body (engfp) then sums the 160 records of its rows."""
-    t, b, w, l = c["t"], c["b"], c["w"], c["l"]
-    col0 = b * OC
-    r = fx.min(rowoff(t // OC, p), I32(TR - 1))
-    cc = col0 + t % OC
-    if fx.const_expr("xv" in c):
-        x = c["xv"]
-    elif fx.const_expr("ylds" in c):
-        x = hx.lload(c["ylds"] + (r * OC + t % OC) * 2, BF16).to(F32)
-    else:
-        x = hx.gload(c["y"] + i64(r * H + cc) * 2, BF16).to(F32)
-    if fx.const_expr("pld" in c and p == 0):
-        f, q, pp, cm = c["pld"]
-    else:
-        f, q, pp, cm = _post_loads(c["R"], c["pre"], c["post"], c["comb"], r, cc)
-    rq = [bf(fma(cm[3][j], f[3], fma(cm[2][j], f[2], fma(cm[1][j], f[1], fma(cm[0][j], f[0], pp[j] * x))))).to(F32) for j in range(4)]
-    ekv = c["engkv"] + i64(r * (5 * H) + cc) * 2
-    kvv = [hx.gload(ekv + i64(h * H) * 2, BF16).to(F32) for h in range(5)]
-    if fx.const_expr("erecv" in c):
-        kve = ES.eng_fetch(c, b, r, cc, kvv)
-    else:
-        kve = kvv
-    gw = [hx.gload(c["enggw"] + i64(h * H + cc) * 4, F32) for h in range(4)]
-    pr = []
-    for j in range_constexpr(4):
-        pr += [rq[j] * rq[j], kve[j] * kve[j], rq[j] * gw[j] * kve[j]]
-    for o in range_constexpr(5):
-        pr = [v + v.shuffle_xor(16 >> o, 32) for v in pr]
-    if (rowoff(w, p) < TR) & (l == 0):
-        for k in range_constexpr(3):
-            hx.stx_dev(c["engp"] + i64((b * MRW(TR) + rowoff(w, p)) * 16 + 4 * k) * 4, fx.Vector.from_elements(pr[4 * k:4 * k + 4], F32))
-
-
-@ASTRewriter.transform
-def _post_body(c, TR, p, pl=None):
+def ffn_post_owner(c, TR):
     """c: t b w l sm (LDS scratch >= 6 KB), y, R, Rout, x1g, pre, post, comb, fnh, fnl, part2, cnt (or, the draft entry:
     demb (the block width W), aid, emb, noise in place of y / R / pre / post / comb)."""
     t, b, w, l, sm = c["t"], c["b"], c["w"], c["l"], c["sm"]
-    tr = _ps_trow(c)   # (band-wide d2 postsplit) the row-thread index: t on the main waves, t - 256 on the helpers (their LDS scratch keeps t: 4096 + t * 8 past the main waves')
     col0 = b * OC
-    live = (tr if p == 0 else tr + 256 * p) < TR * OC   # (row 8 p + t // OC < TR; OC = 32: 8 rows a pass)
-    r = fx.min(rowoff(tr // OC, p), I32(TR - 1))
+    live = t < TR * OC
+    r = fx.min(t // OC, I32(TR - 1))
     cc = col0 + t % OC
     if fx.const_expr("demb" in c):
         # the draft entry (no layer before it): row r's block state as draft_ctx.stage_block_state defines it -- R_h = the
@@ -1658,9 +1009,7 @@ def _post_body(c, TR, p, pl=None):
             x = hx.lload(c["ylds"] + (r * OC + t % OC) * 2, BF16).to(F32)
         else:
             x = hx.gload(c["y"] + i64(r * H + cc) * 2, BF16).to(F32)
-        if fx.const_expr(pl is not None):   # (cN postpf) this pass's TP-independent loads, issued by the caller during the previous pass
-            f, q, pp, cm = pl
-        elif fx.const_expr("pld" in c and p == 0):   # (tpov1) issued before the TP poll by post_loads (the same loads)
+        if fx.const_expr("pld" in c):   # (tpov1) issued before the TP poll by post_loads (the same loads)
             f, q, pp, cm = c["pld"]
         else:
             f, q, pp, cm = _post_loads(c["R"], c["pre"], c["post"], c["comb"], r, cc)
@@ -1677,29 +1026,28 @@ def _post_body(c, TR, p, pl=None):
             if fx.const_expr("erecv" in c):
                 # (engtp) the columns of another rank's shard from its pushes (engram.eng_fetch); the value -> LDS
                 kve = ES.eng_fetch(c, b, r, cc, kvv)
-                hx.lstore(sm + KVO(TR) + t * 2, kve[4].to(BF16))   # (bf16-exact; ends below Y2L)
+                hx.lstore(sm + 6272 + t * 2, kve[4].to(BF16))   # (bf16-exact; ends below Y2L)
             else:
                 kve = kvv
-            if fx.const_expr("engfp" not in c):   # (cN fixc3 C3b) with engfp: the partials were published and waited for in ffn_post_owner's phase 1 (_eng_pub), nothing of this pass's own exchange
-                gw = [hx.gload(c["enggw"] + i64(h * H + cc) * 4, F32) for h in range(4)]
-                pr = []
-                for j in range_constexpr(4):
-                    pr += [rq[j] * rq[j], kve[j] * kve[j], rq[j] * gw[j] * kve[j]]
-                for o in range_constexpr(5):
-                    pr = [v + v.shuffle_xor(16 >> o, 32) for v in pr]
-                if (rowoff(w, p) < TR) & (l == 0):
-                    for k in range_constexpr(3):
-                        hx.stx_dev(c["engp"] + i64((b * MRW(TR) + rowoff(w, p)) * 16 + 4 * k) * 4, fx.Vector.from_elements(pr[4 * k:4 * k + 4], F32))
-                hx.wait_storecnt0()
-                hx.bar()
-                if t == 0:
-                    hx.put(c["engflag"] + i64(b if p == 0 else b + NOWN * p) * 8, I32(0), c["engtag"])   # (c2: a flag set a pass: the second pass's readers must not see the first pass's flags)
-                hx.wait_flags(c["engflag"] if p == 0 else c["engflag"] + i64(NOWN * 8 * p), NOWN, c["engtag"], w, l, 13)
-                hx.bar()
-            if rowoff(w, p) < TR:
+            gw = [hx.gload(c["enggw"] + i64(h * H + cc) * 4, F32) for h in range(4)]
+            pr = []
+            for j in range_constexpr(4):
+                pr += [rq[j] * rq[j], kve[j] * kve[j], rq[j] * gw[j] * kve[j]]
+            for o in range_constexpr(5):
+                pr = [v + v.shuffle_xor(16 >> o, 32) for v in pr]
+            if (w < TR) & (l == 0):
+                for k in range_constexpr(3):
+                    hx.stx_dev(c["engp"] + i64((b * 8 + w) * 16 + 4 * k) * 4, fx.Vector.from_elements(pr[4 * k:4 * k + 4], F32))
+            hx.wait_storecnt0()
+            hx.bar()
+            if t == 0:
+                hx.put(c["engflag"] + i64(b) * 8, I32(0), c["engtag"])
+            hx.wait_flags(c["engflag"], NOWN, c["engtag"], w, l, 13)
+            hx.bar()
+            if w < TR:
                 tot = [F32(0.0)] * 12
                 for kq in range_constexpr(NOWN // 32):
-                    src = c["engp"] + i64(((l + 32 * kq) * MRW(TR) + rowoff(w, p)) * 16) * 4
+                    src = c["engp"] + i64(((l + 32 * kq) * 8 + w) * 16) * 4
                     got = [hx.gload(src + i64(16 * k), F32, 4) for k in range(3)]
                     tot = [tot[k] + got[k // 4][k % 4] for k in range(12)]
                 for o in range_constexpr(5):
@@ -1712,11 +1060,11 @@ def _post_body(c, TR, p, pl=None):
                         mag = fsqrt(fx.max(abs(dot), F32(1e-6)))
                         sg = (dot < F32(0.0)).select(F32(0.0) - mag, mag)
                         gsel = (l == j).select(frcp(F32(1.0) + fexp(F32(0.0) - sg)), gsel)
-                    hx.lstore(sm + 6144 + (rowoff(w, p) * 4 + l) * 4, gsel)
+                    hx.lstore(sm + 6144 + (w * 4 + l) * 4, gsel)
             hx.bar()
         gts = [hx.lload(sm + 6144 + (r * 4 + j) * 4, F32) for j in range(4)]
         if fx.const_expr("erecv" in c):
-            kvv[4] = hx.lload(sm + KVO(TR) + t * 2, BF16).to(F32)
+            kvv[4] = hx.lload(sm + 6272 + t * 2, BF16).to(F32)
         rq = [c["eng"].select(bf(rq[j] + gts[j] * kvv[4]).to(F32), rq[j]) for j in range(4)]
     srs = F32(0.0)
     for j in range_constexpr(4):
@@ -1739,12 +1087,12 @@ def _post_body(c, TR, p, pl=None):
             if fx.const_expr("x8a" not in c):
                 hx.stx_dev(c["Rout"] + i64((r * 4 + j) * H + cc) * 2, rq[j].to(BF16))
             else:   # (S1 postv) stage the 4 rows' bf16 in this wave's LDS tile; one b64 store a lane below
-                hx.lstore(sm + RQO + BQ(TR) + ((r * 4 + j) * OC + t % OC) * 2, rq[j].to(BF16))
+                hx.lstore(sm + RQO + 4384 + ((r * 4 + j) * OC + t % OC) * 2, rq[j].to(BF16))
             hx.lstore(sm + RQO + ((r * 4 + j) * OC + t % OC) * 4, rq[j])    # R'' for the mix (LDS [r][4][20] f32)
         if fx.const_expr("x8a" in c):   # (S1 postv) lane l: row j = l // 8, columns 4 (l % 8) .. + 3 of this owner (one wave's own tile)
             llvm.inline_asm(None, [], "s_wait_dscnt 0x0", "~{memory}", has_side_effects=True)
             lq = t % OC
-            w4 = hx.lload(sm + RQO + BQ(TR) + ((r * 4 + lq // 8) * OC + (lq % 8) * 4) * 2, BF16, 4, align=8)
+            w4 = hx.lload(sm + RQO + 4384 + ((r * 4 + lq // 8) * OC + (lq % 8) * 4) * 2, BF16, 4, align=8)
             hx.stx_dev(c["Rout"] + i64((r * 4 + lq // 8) * H + col0 + (lq % 8) * 4) * 2, w4)
         hx.stx_dev(c["x1g"] + i64(r * H + cc) * 2, x1)
         if fx.const_expr("x8a" in c):
@@ -1761,11 +1109,11 @@ def _post_body(c, TR, p, pl=None):
     # readers are past pflag (wait_storecnt0 + bar below), as before.
     assert OC == 32
     llvm.inline_asm(None, [], "s_wait_dscnt 0x0", "~{memory}", has_side_effects=True)
-    wq = rowoff(tr // OC, p)
+    wq = t // OC
     if (wq < TR) & (t % OC == 0):
         a = F32(0.0)
         z = F32(0.0)
-        V4 = [hx.lload(sm + 4096 + ((t // OC) * OC + 2 * kk) * 8, F32, 4, align=16) for kk in range(OC // 2)]   # (the wave's own 32 entries: written at 4096 + t * 8 this pass; wq = 8 p + wave past 8 rows would read other waves' / the gate words)   # (S2 rsum16)
+        V4 = [hx.lload(sm + 4096 + (wq * OC + 2 * kk) * 8, F32, 4, align=16) for kk in range(OC // 2)]   # (S2 rsum16)
         sched_barrier()   # (S2 rsum16: the 16 reads stay issued before the adds)
         for kk in range_constexpr(OC // 2):
             v4 = V4[kk]
@@ -1773,99 +1121,13 @@ def _post_body(c, TR, p, pl=None):
             z = z + v4[1]
             a = a + v4[2]
             z = z + v4[3]
-        hx.stx_dev(c["part2"] + i64((b * MRW(TR) + wq) * 32 + 24) * 4, a)
-        hx.stx_dev(c["part2"] + i64((b * MRW(TR) + wq) * 32 + 25) * 4, z)
-
-@ASTRewriter.transform
-def ffn_post_owner(c, TR):
-    """c: t b w l sm (LDS scratch >= 6 KB), y, R, Rout, x1g, pre, post, comb, fnh, fnl, part2, cnt (or, the draft entry:
-    demb (the block width W), aid, emb, noise in place of y / R / pre / post / comb). Rows past 8 (TR > 8) take a second
-    pass of the same body (row = 8 p + t // OC); one count / flag after the passes."""
-    t, b = c["t"], c["b"]
-    NPS = PASSES(TR)
-    if fx.const_expr("engfp" in c):   # (cN fixc3 C3b) an Engram layer (runtime c["eng"], CTA-uniform): every pass's Engram partials first, ONE flag, ONE wait; the passes below then only sum / gate
-        if hx.unlikely(c["eng"]):   # (c1 code size: off the hot path, as _post_body's Engram branch)
-            for p in range_constexpr(NPS):
-                _eng_pub(c, TR, p)
-            hx.wait_storecnt0()
-            hx.bar()
-            if t == 0:
-                hx.put(c["engflag"] + i64(b) * 8, I32(0), c["engtag"])   # (the first pass's flag set, as the passes' own would for p = 0: every record of every pass is stored before it)
-            hx.wait_flags(c["engflag"], NOWN, c["engtag"], c["w"], c["l"], 13)
-            hx.bar()
-    if fx.const_expr("psf" in c):   # (d2b postsplit of the FFN post) the main waves: the even passes; the odd ones on the owner CTA's helper waves (ffn_post_help_f) under the lflags switch PSFSW (bit 61; off: every pass here, as before). No Engram branch in this post
-        if c["psfon"]:   # (lflags PSFSW on) the split
-            _psf_bar_mark(c)
-            if fx.const_expr("ppf" in c):   # (d2b + postpf, TR <= postpf_max) the main waves' even passes software-pipelined as postpf does (pass p + 2's TP-independent loads before pass p's body); the runtime bit picks, both loops in the ELF
-                if c["ppf"]:
-                    col0_ = b * OC
-                    pl_ = c["pld"] if "pld" in c else _post_loads(c["R"], c["pre"], c["post"], c["comb"], fx.min(rowoff(t // OC, 0), I32(TR - 1)), col0_ + t % OC)
-                    for p in range_constexpr(NPS):
-                        if fx.const_expr(p % 2 == 0):
-                            cur_ = pl_
-                            if fx.const_expr(p + 2 < NPS):
-                                pl_ = _post_loads(c["R"], c["pre"], c["post"], c["comb"], fx.min(rowoff(t // OC, p + 2), I32(TR - 1)), col0_ + t % OC)
-                            _post_body(c, TR, p, cur_)
-                if c["ppf_off"]:
-                    for p in range_constexpr(NPS):
-                        if fx.const_expr(p % 2 == 0):
-                            _post_body(c, TR, p)
-            else:
-                for p in range_constexpr(NPS):
-                    if fx.const_expr(p % 2 == 0):
-                        _post_body(c, TR, p)
-            _psf_bar_none(c, "main")
-            if t < 8:   # the helpers' passes stored (each helper wave: s_wait_storecnt 0, then its tag): lanes 0..7 of wave 0 wait one helper each, before the drain / barrier / pflag below
-                _psf_wait(c["sm"] + PS_TAGF(TR) + 4 + t * 4, c["ptag"], t + 1)
-        if c["psfoff"]:   # (lflags PSFSW off) the main waves run every pass, as without psf (postpf's pipeline where ppf is keyed, else the plain loop): the code below the psf branch, verbatim
-            if fx.const_expr("ppf" in c):
-                if c["ppf"]:
-                    col1_ = b * OC
-                    pm_ = c["pld"] if "pld" in c else _post_loads(c["R"], c["pre"], c["post"], c["comb"], fx.min(rowoff(t // OC, 0), I32(TR - 1)), col1_ + t % OC)
-                    for p in range_constexpr(NPS):
-                        cu_ = pm_
-                        if fx.const_expr(p + 1 < NPS):
-                            pm_ = _post_loads(c["R"], c["pre"], c["post"], c["comb"], fx.min(rowoff(t // OC, p + 1), I32(TR - 1)), col1_ + t % OC)
-                        _post_body(c, TR, p, cu_)
-                if c["ppf_off"]:
-                    for p in range_constexpr(NPS):
-                        _post_body(c, TR, p)
-            else:
-                for p in range_constexpr(NPS):
-                    _post_body(c, TR, p)
-    elif fx.const_expr("psplit" in c):   # (band-wide d2 postsplit) the main waves: the even passes; the odd ones on the owner CTA's helper waves (ffn_post_help) unless c["psoff"] (an Engram layer: all here)
-        for p in range_constexpr(NPS):
-            if fx.const_expr(p % 2 == 0):
-                _post_body(c, TR, p)
-            else:
-                if c["psoff"]:
-                    _post_body(c, TR, p)
-        if c["pson"]:   # the helpers' passes stored (each helper wave: s_wait_storecnt 0, then its tag): lanes 0..7 of wave 0 wait one helper each, before the drain / barrier / flag below
-            if t < 8:
-                _ps_wait(c["sm"] + PS_TAG(TR) + 4 + t * 4, c["ptag"])
-    elif fx.const_expr(NPS > 1 and "demb" not in c and "ppf" in c):   # (cN postpf) runtime switch c["ppf"] (lflags POSTPFSW): software pipeline, pass p + 1's _post_loads issued before pass p's body (its stores / dscnt waits kept the compiler from hoisting them); both loops in the ELF
-        if c["ppf"]:
-            col0_ = b * OC
-            pl_ = c["pld"] if "pld" in c else _post_loads(c["R"], c["pre"], c["post"], c["comb"], fx.min(rowoff(t // OC, 0), I32(TR - 1)), col0_ + t % OC)
-            for p in range_constexpr(NPS):
-                cur_ = pl_
-                if fx.const_expr(p + 1 < NPS):
-                    pl_ = _post_loads(c["R"], c["pre"], c["post"], c["comb"], fx.min(rowoff(t // OC, p + 1), I32(TR - 1)), col0_ + t % OC)
-                _post_body(c, TR, p, cur_)
-        if c["ppf_off"]:
-            for p in range_constexpr(NPS):
-                _post_body(c, TR, p)
-    else:
-        for p in range_constexpr(NPS):
-            _post_body(c, TR, p)
+        hx.stx_dev(c["part2"] + i64((b * 8 + wq) * 32 + 24) * 4, a)
+        hx.stx_dev(c["part2"] + i64((b * 8 + wq) * 32 + 25) * 4, z)
     hx.wait_storecnt0()
     hx.bar()
     if t == 0:
         if fx.const_expr("pflag" in c):   # (v3 e9 / e1) one LL flag an owner, not a 256-way counter
             hx.put(c["pflag"] + i64(b) * 8, I32(0), c["ptag"])
-            if fx.const_expr("apcnt" in c):   # (cN starve (b)) the apflag page's half counter (the waiters' one-lane hint)
-                if c["apcon"]:   # (lflags APCNTSW, bit 56; off: no arrival, the waiters skip the counter as well)
-                    hx.apcnt_arrive(c["pflag"], b, c["ptag"])
         else:
             hx.atomic_add(c["cnt"], 1)
 
@@ -1879,102 +1141,22 @@ OPL = (NOWN + NL1 - 1) // NL1   # owners a level-1 CTA (43)
 
 
 @ASTRewriter.transform
-def ffn_post_help(c, TR):
-    """(band-wide d2 postsplit) an owner CTA's helper waves (t 256..511, c["toff"] = 256): wait the main waves' 'y2 in LDS' tag, run the odd passes of
-    ffn_post_owner (rows rowoff((t - 256) // 32, p): the rows the main waves skip), drain this wave's stores, post its done tag. Not in an Engram layer
-    (c["pson"] false: the main waves run every pass there, with the Engram branch's CTA barriers)."""
-    w, l = c["w"], c["l"]
-    NPS = PASSES(TR)
-    if c["pson"]:
-        _ps_wait(c["sm"] + PS_TAG(TR), c["ptag"])
-        for p in range_constexpr(NPS):
-            if fx.const_expr(p % 2 == 1):
-                _post_body(c, TR, p)
-        hx.wait_storecnt0()
-        ps_put(c["sm"] + PS_TAG(TR) + 4 + (w - 8) * 4, c["ptag"], l)
-
-
-@ASTRewriter.transform
-def ffn_post_help_f(c, TR):
-    """(d2b postsplit of the FFN post) an owner CTA's helper waves (t 256..511, c["toff"] = 256), before they park for the layer's UG: wait the main
-    waves' 'y1 in LDS' tag (tp3_sum's sum, posted past its bar_lds), run the odd passes of the FFN post (rows rowoff((t - 256) // 32, p): the rows
-    the main waves skip; the same per-row arithmetic and stores), drain this wave's stores, post its done tag. The main waves' wave 0 waits the 8
-    done tags before the post's s_wait_storecnt 0 + barrier + pflag, so pflag still follows every pass's global stores."""
-    w, l = c["w"], c["l"]
-    NPS = PASSES(TR)
-    _psf_bar_mark(c)
-    if l == 0:   # one lane a helper wave polls the 'y1 ready' word (LDS only); the wave's other lanes wait at the reconvergence (no multi-lane poll)
-        _psf_wait(c["sm"] + PS_TAGF(TR), c["ptag"], I32(0))
-    hx.fence_acquire("workgroup")
-    for p in range_constexpr(NPS):
-        if fx.const_expr(p % 2 == 1):
-            _post_body(c, TR, p)
-    _psf_bar_none(c, "helper")
-    hx.wait_storecnt0()
-    ps_put(c["sm"] + PS_TAGF(TR) + 4 + (w - 8) * 4, c["ptag"], l)
-
-
-@ASTRewriter.transform
-def _l1_s(c, j, TR):
-    """mix_l1's sums as before: thread = (token, value), the OPL owners' 4 B loads of one value, summed in owner order."""
-    t = c["t"]
-    NT = TG * 25 if TR <= 8 else TR * 25
-    for p in range_constexpr((NT + 255) // 256):
-        ti = t if p == 0 else t + 256 * p
-        if ti < NT:
-            tok = ti // 25
-            v = ti % 25
-            k0 = j * OPL
-            pv = [hx.gload(c["part2"] + i64(((fx.min(k0 + k, I32(NOWN - 1))) * MRW(TR) + tok) * 32 + v) * 4, F32) for k in range(OPL)]
-            s = F32(0.0)
-            for k in range_constexpr(OPL):
-                s = s + (k0 + k < NOWN).select(pv[k], F32(0.0))
-            hx.stx_dev(c["part3"] + i64((j * MRW(TR) + tok) * 32 + v) * 4, s)
-
-
-L1G4 = 7   # (band-mid l1v4) value groups of 4 covering the 25 summed values (24..27: 25..27 ride along in the 32-float row, unread)
-
-
-@ASTRewriter.transform
-def _l1_v4(c, j, TR):
-    """(band-mid l1v4) mix_l1's sums with thread = (token, value group of 4): ONE b128 load per owner (part2 values 4 g .. 4 g + 3, 16 B aligned:
-    a row is 32 f32), each element summed in the same owner order as _l1_s (bit-identical part3[.., v] for v < 25); TR 72: 504 threads = 2 passes
-    of 27 loads instead of 8 passes. part2 is this GPU's own (mix owners' / ffn_post_owner's stx_dev), past cnt2's count + acquire_se: no
-    cross-GPU data, no per-8-B tags needed. part3 values 25..27 get sums of part2 25..27 (not read: the Sinkhorn reads v < 25)."""
-    t = c["t"]
-    NT = TR * L1G4
-    for p in range_constexpr((NT + 255) // 256):
-        ti = t if p == 0 else t + 256 * p
-        if ti < NT:
-            tok = ti // L1G4
-            vg = ti % L1G4
-            k0 = j * OPL
-            pv = [hx.gload(c["part2"] + i64(((fx.min(k0 + k, I32(NOWN - 1))) * MRW(TR) + tok) * 32 + 4 * vg) * 4, F32, 4, align=16) for k in range(OPL)]
-            s4 = []
-            for e in range_constexpr(4):
-                s = F32(0.0)
-                for k in range_constexpr(OPL):
-                    s = s + (k0 + k < NOWN).select(pv[k][e], F32(0.0))
-                s4.append(s)
-            hx.stx_dev(c["part3"] + i64((j * MRW(TR) + tok) * 32 + 4 * vg) * 4, fx.Vector.from_elements(s4, F32))
-
-
-@ASTRewriter.transform
 def mix_l1(c, j):
     """Level-1 CTA j (< NL1): thread t < TG * 25 = (token, value) sums owners [OPL j, OPL (j + 1)) of part2 -> part3 [j];
-    counted in cnt3 (c2: TR > 8 rows take 25 TR threads in 2 passes). c: t part2 part3 cnt2 cnt3 (TR: default 6)."""
+    counted in cnt3. c: t part2 part3 cnt2 cnt3."""
     t = c["t"]
-    TR = c.get("TR", 6)
     if t == 0:
         hx.wait_count(c["cnt2"], NOWN, 14)
     hx.bar()
-    if fx.const_expr("l1on" in c):   # (band-mid l1v4) compiled in where SegPlan.l1v4: BOTH forms, the layer row's lflags bit 62 picks
-        if c["l1on"]:
-            _l1_v4(c, j, TR)
-        if c["l1off"]:
-            _l1_s(c, j, TR)
-    else:
-        _l1_s(c, j, TR)
+    if t < TG * 25:
+        tok = t // 25
+        v = t % 25
+        k0 = j * OPL
+        pv = [hx.gload(c["part2"] + i64(((fx.min(k0 + k, I32(NOWN - 1))) * 8 + tok) * 32 + v) * 4, F32) for k in range(OPL)]
+        s = F32(0.0)
+        for k in range_constexpr(OPL):
+            s = s + (k0 + k < NOWN).select(pv[k], F32(0.0))
+        hx.stx_dev(c["part3"] + i64((j * 8 + tok) * 32 + v) * 4, s)
     hx.wait_storecnt0()
     hx.bar()
     if t == 0:
@@ -1982,18 +1164,18 @@ def mix_l1(c, j):
 
 
 @ASTRewriter.transform
-def _sink_body(c, TR, p):
+def sinkhorn2(c):
     """CTA 1: front_E2's Sinkhorn (wave = token, lane = comb element) from the 256 owners' partials.
     c: t w l sm, part2, cnt, hsc, hbs, npre, npost, ncomb, rms_eps, hc_eps."""
     t, w, l = c["t"], c["w"], c["l"]
-    row = rowoff(w, p)
+    row = w
     if t == 0:
         hx.wait_count(c["cnt3"], NL1, 14)
     hx.bar()
     lm = l % 25
     # (counted done: ffn_c2 of this CTA waited before) lane l sums owners l, l + 32, .. of all 25 values, then wave sums
     sb = c["sm"] + O_RED + w * 128
-    pv = [hx.gload(c["part3"] + i64((k * MRW(TR) + rowoff(w, p)) * 32 + lm) * 4, F32) for k in range(NL1)]
+    pv = [hx.gload(c["part3"] + i64((k * 8 + w) * 32 + lm) * 4, F32) for k in range(NL1)]
     sacc = F32(0.0)
     for k in range_constexpr(NL1):
         sacc = sacc + pv[k]
@@ -2036,17 +1218,6 @@ def _sink_body(c, TR, p):
         P = dv(P, eps + csum(P))
     if l < 16:
         hx.stx_dev(c["ncomb"] + i64(row * 16 + e) * 4, P)
-
-@ASTRewriter.transform
-def sinkhorn2(c):
-    """CTA 1: front_E2's Sinkhorn (wave = token, lane = comb element) from the 256 owners' partials; rows 8..15 (TR > 8)
-    a second pass of the waves. c: t w l sm, part2, cnt, hsc, hbs, npre, npost, ncomb, rms_eps, hc_eps (TR: default 6)."""
-    t = c["t"]
-    TR = c.get("TR", 6)
-    skp = c.get("sk_pass", None)   # (one pass on this CTA: the passes run on PASSES(TR) CTAs, rows are independent)
-    for p in range_constexpr(PASSES(TR)):
-        if fx.const_expr(skp is None or skp == p):
-            _sink_body(c, TR, p)
     hx.wait_storecnt0()
     hx.bar()
     if t == 0:
@@ -2054,128 +1225,30 @@ def sinkhorn2(c):
 
 
 @ASTRewriter.transform
-def mix_owner_gt(c, TR):
-    """(cN mixw / mixskip) mix_owner_g's tail alone: the drain + per-owner count (a router CTA's helper: at its UG-start barrier)."""
-    t = c["t"]
-    if c.get("bs", I32(0)) < I32(RCTA0):
-        hx.wait_storecnt0()
-        hx.bar()
-        if t == 0:
-            hx.atomic_add(c["cnt2"], 1)
-
-
-@ASTRewriter.transform
-def mix_owner_gw(c, TR):
-    """(cN mixw, YF_MIXW) mix_owner_g on the WMMA: the same 24 logits a row, part2[(b MRW + row) 32 + o] f32, then the same drain / bar / count.
-    Wave w = M tile w (rows 16 w .. 16 w + 15, clamped to TR - 1; TR <= 128 -> <= 8 tiles), 2 N tiles (o 0..15, 16..23: tile 1's lanes 8..15
-    re-read rows 16..23, their results unused), K = 4 streams x this owner's 32 columns = 4 K32 steps (front_B's operand layout:
-    A = R (global bf16, lane l % 16 = row, (l // 16) 16 cols), B = fn hi / lo (bf16, lane l % 16 = o), two WMMAs a (stream, N tile)).
-    fn = hi + lo exactly as the VALU path's fw (bf16 pair ~ fp32 to 2^-17); R bf16 x bf16 products exact, f32 accumulate: only the
-    accumulation order / the matrix core's internal rounding differ (<= ~1e-5 of sum |terms| over the 128 terms, typ 1e-6; not bitwise).
-    VGPR ~ 32 (A) + 128 (fn) + 16 (acc), the same order as front_B's 160 fn."""
-    t, b = c["t"], c["b"]
-    w = t // 32
-    l = t % 32
-    col0 = b * OC
-    if w < (TR + 15) // 16:
-        fw = []
-        for j in range_constexpr(4):
-            for n in range_constexpr(2):
-                fr = (n * 16 + l % 8) if n == 1 else (n * 16 + l % 16)
-                off = i64((fr * 4 + j) * H + col0 + (l // 16) * 16) * 2
-                fw.append((hx.gload(c["fnh"] + off, BF16, 16, align=16), hx.gload(c["fnl"] + off, BF16, 16, align=16)))
-        rr = fx.min(w * 16 + l % 16, I32(TR - 1))
-        av = [hx.gload(c["Rq"] + i64((rr * 4 + j) * H + col0 + (l // 16) * 16) * 2, BF16, 16, align=16) for j in range(4)]
-        sched_barrier()
-        acc = [fx.Vector.filled(8, 0.0, F32), fx.Vector.filled(8, 0.0, F32)]
-        for j in range_constexpr(4):
-            for n in range_constexpr(2):
-                fh, fl = fw[j * 2 + n]
-                acc[n] = hx.wmma_bf16(av[j], fh, acc[n])
-                acc[n] = hx.wmma_bf16(av[j], fl, acc[n])
-        for n in range_constexpr(2):
-            o = n * 16 + l % 16
-            for i in range_constexpr(8):
-                row = w * 16 + (l // 16) * 8 + i
-                if n == 0:
-                    if row < TR:
-                        hx.stx_dev(c["part2"] + i64((b * MRW(TR) + row) * 32 + o) * 4, acc[n][i])
-                else:
-                    if (row < TR) & (l % 16 < 8):
-                        hx.stx_dev(c["part2"] + i64((b * MRW(TR) + row) * 32 + o) * 4, acc[n][i])
-    mix_owner_gt(c, TR)
-
-
-@ASTRewriter.transform
 def mix_owner_g(c, TR):
     """(v2, attention side) ffn_mix_owner with R'' read back from the owner's own global writes (c["Rq"]: aRout, bf16,
     the same values ffn_post_owner kept in LDS): runs after stage A / C, when the LDS copy is gone. c: t b fnh fnl Rq
-    part2 cnt2. (cN mixsplit) TR >= 18 (>= 3 row groups): two thread groups (t < 96 and t in [128, 224); 160 of the 256 threads were idle)
-    take the row groups in turn -- each row's sum is the same 32 fma in the same order, written to the same part2 slot: bit-identical,
-    the per-owner count unchanged; TR < 18 is the code as it was (mix_owner_g1)."""
-    if fx.const_expr("mixskip" in c):   # (cN YF_MIXSKIP, DIAGNOSTIC: part2 garbage) no logits, the drain / bar / count only
-        mix_owner_gt(c, TR)
-    elif fx.const_expr("mixw" in c):   # (cN YF_MIXW) the WMMA form
-        mix_owner_gw(c, TR)
-    else:
-        if fx.const_expr(TR >= 18):
-            t, b = c["t"], c["b"]
-            col0 = b * OC
-            hs = t // 128
-            tq = t - hs * 128
-            if (tq < NMIX * 4) & (t < 224):
-                o = tq // 4
-                j = tq % 4
-                fh = [hx.gload(c["fnh"] + i64((o * 4 + j) * H + col0 + 4 * k) * 2, BF16, 4, align=8) for k in range(OC // 4)]
-                fl = [hx.gload(c["fnl"] + i64((o * 4 + j) * H + col0 + 4 * k) * 2, BF16, 4, align=8) for k in range(OC // 4)]
-                fw = [fh[k // 4][k % 4].to(F32) + fl[k // 4][k % 4].to(F32) for k in range(OC)]
-                for pg in range_constexpr((-(-TR // 6) + 1) // 2):   # this thread group's pg-th row group: rows 6 (2 pg + hs) ..
-                    g0 = (2 * pg + hs) * 6
-                    rqv = [[hx.gload(c["Rq"] + i64((fx.min(g0 + ri, I32(TR - 1)) * 4 + j) * H + col0 + 4 * k) * 2, BF16, 4, align=8) for k in range(OC // 4)] for ri in range(6)]
-                    for ri in range_constexpr(6):
-                        s = F32(0.0)
-                        for k in range_constexpr(OC):
-                            s = fma(fw[k], rqv[ri][k // 4][k % 4].to(F32), s)
-                        s = s + s.shuffle_xor(1, 32)
-                        s = s + s.shuffle_xor(2, 32)
-                        if (j == 0) & (g0 + ri < TR):
-                            hx.stx_dev(c["part2"] + i64((b * MRW(TR) + g0 + ri) * 32 + o) * 4, s)
-            if c.get("bs", I32(0)) < I32(RCTA0):   # (S1 m2de) a router CTA's (helper) drain + count: at its UG-start barrier
-                hx.wait_storecnt0()
-                hx.bar()
-                if t == 0:
-                    hx.atomic_add(c["cnt2"], 1)
-        else:
-            mix_owner_g1(c, TR)
-
-
-@ASTRewriter.transform
-def mix_owner_g1(c, TR):
-    """mix_owner_g as it was (TR < 18)."""
+    part2 cnt2."""
     t, b = c["t"], c["b"]
     col0 = b * OC
     if t < NMIX * 4:
         o = t // 4
         j = t % 4
-        wsum = [F32(0.0)] * max(8, TR)
+        wsum = [F32(0.0)] * 8
         fh = [hx.gload(c["fnh"] + i64((o * 4 + j) * H + col0 + 4 * k) * 2, BF16, 4, align=8) for k in range(OC // 4)]
         fl = [hx.gload(c["fnl"] + i64((o * 4 + j) * H + col0 + 4 * k) * 2, BF16, 4, align=8) for k in range(OC // 4)]
-        fw = None
-        for g0 in range_constexpr(0, TR, 6):   # (c2) the rows in groups of 6 (c1: one group): 6 x 8 loads live, not TR x 8 (VGPR spill)
-            rg = range(g0, min(g0 + 6, TR))
-            rqv = [[hx.gload(c["Rq"] + i64((rr * 4 + j) * H + col0 + 4 * k) * 2, BF16, 4, align=8) for k in range(OC // 4)] for rr in rg]
-            if g0 == 0:
-                fw = [fh[k // 4][k % 4].to(F32) + fl[k // 4][k % 4].to(F32) for k in range(OC)]
-            for ri, rr in enumerate(rg):
-                s = F32(0.0)
-                for k in range_constexpr(OC):
-                    s = fma(fw[k], rqv[ri][k // 4][k % 4].to(F32), s)
-                s = s + s.shuffle_xor(1, 32)
-                s = s + s.shuffle_xor(2, 32)
-                wsum[rr] = s
+        rqv = [[hx.gload(c["Rq"] + i64((rr * 4 + j) * H + col0 + 4 * k) * 2, BF16, 4, align=8) for k in range(OC // 4)] for rr in range(TR)]
+        fw = [fh[k // 4][k % 4].to(F32) + fl[k // 4][k % 4].to(F32) for k in range(OC)]
+        for rr in range_constexpr(TR):
+            s = F32(0.0)
+            for k in range_constexpr(OC):
+                s = fma(fw[k], rqv[rr][k // 4][k % 4].to(F32), s)
+            s = s + s.shuffle_xor(1, 32)
+            s = s + s.shuffle_xor(2, 32)
+            wsum[rr] = s
         if j == 0:
             for rr in range_constexpr(TR):
-                hx.stx_dev(c["part2"] + i64((b * MRW(TR) + rr) * 32 + o) * 4, wsum[rr])
+                hx.stx_dev(c["part2"] + i64((b * 8 + rr) * 32 + o) * 4, wsum[rr])
     if c.get("bs", I32(0)) < I32(RCTA0):   # (S1 m2de) a router CTA's (helper) drain + count: at its UG-start barrier
         hx.wait_storecnt0()
         hx.bar()
@@ -2194,21 +1267,16 @@ def x8_self(c, TR):
     t, w, l, sm = c["t"], c["w"], c["l"], c["sm"]
     hx.wait_flags(c["pflag"], NOWN, c["ptag"], w, l, 13, backoff=True)
     hx.bar()
-    X8LS_ = X8LS_FN(TR)
-    for p in range_constexpr(PASSES(TR)):   # (c2) rows 8.. a second pass of the waves
-        wr = fx.min(rowoff(w, p), I32(TR - 1))
-        pv = [hx.gload(c["part2"] + i64(((l + 32 * k) * MRW(TR) + wr) * 32 + 25) * 4, F32) for k in range(NOWN // 32)]
-        if rowoff(w, p) < TR:
-            s = F32(0.0)
-            for k in range_constexpr(NOWN // 32):
-                s = s + pv[k]
-            for o in range_constexpr(5):
-                s = s + s.shuffle_xor(16 >> o, 32)
-            if l == 0:
-                if fx.const_expr(TR <= 14):
-                    hx.lstore(sm + X8LS_ + X8RS(TR) + rowoff(w, p) * 4, rsq(s * F32(1.0 / H) + F32(c["norm_eps"])))
-                else:   # (c4) the x8 rows go to global: LDS X8LO.. holds only the rows' rstd
-                    hx.lstore(sm + X8LO + rowoff(w, p) * 4, rsq(s * F32(1.0 / H) + F32(c["norm_eps"])))
+    wr = fx.min(w, I32(TR - 1))
+    pv = [hx.gload(c["part2"] + i64(((l + 32 * k) * 8 + wr) * 32 + 25) * 4, F32) for k in range(NOWN // 32)]
+    if w < TR:
+        s = F32(0.0)
+        for k in range_constexpr(NOWN // 32):
+            s = s + pv[k]
+        for o in range_constexpr(5):
+            s = s + s.shuffle_xor(16 >> o, 32)
+        if l == 0:
+            hx.lstore(sm + X8LS + 1024 + w * 4, rsq(s * F32(1.0 / H) + F32(c["norm_eps"])))
     hx.bar()
     NBK = TR * (H // 32)
     for it in range_constexpr((NBK + 255) // 256):
@@ -2216,10 +1284,7 @@ def x8_self(c, TR):
         if blk < NBK:
             rr = blk // (H // 32)
             bc = blk % (H // 32)
-            if fx.const_expr(TR <= 14):
-                rs = hx.lload(sm + X8LS_ + X8RS(TR) + rr * 4, F32)
-            else:
-                rs = hx.lload(sm + X8LO + rr * 4, F32)
+            rs = hx.lload(sm + X8LS + 1024 + rr * 4, F32)
             xv = [hx.gload(c["x1g"] + i64(rr * H + bc * 32 + 8 * h) * 2, BF16, 8, align=16) for h in range(4)]
             nv = [hx.gload(c["nw"] + i64(bc * 32 + 8 * h) * 2, BF16, 8, align=16) for h in range(4)]
             vals = [bf((xv[h][e].to(F32) * rs) * nv[h][e].to(F32)).to(F32) for h in range(4) for e in range(8)]
@@ -2228,143 +1293,57 @@ def x8_self(c, TR):
                 am = fx.max(am, abs(vals[e]))
             code = e8m0_of(am)
             words = q8words(vals, inv_pow2(code))
-            if fx.const_expr(TR <= 14):
-                hx.lstore(sm + X8LO + rr * H + bc * 32, fx.Vector.from_elements(words[:4], I32), align=16)
-                hx.lstore(sm + X8LO + rr * H + bc * 32 + 16, fx.Vector.from_elements(words[4:], I32), align=16)
-                hx.lstore(sm + X8LS_ + rr * (H // 32) + bc, code.to(fx.Int8))
-            else:   # (c4) TR > 14: the TR x 5120 B rows do not fit the LDS: every shared CTA writes them to the global x8 / xs itself
-                hx.stx_dev(c["x8"] + i64(rr * H + bc * 32), fx.Vector.from_elements(words[:4], I32))
-                hx.stx_dev(c["x8"] + i64(rr * H + bc * 32 + 16), fx.Vector.from_elements(words[4:], I32))
-                hx.gstore(c["xs"] + i64(rr * (H // 32) + bc), code.to(fx.Int8), scope="agent", align=1)
-    if fx.const_expr(TR > 14):
-        hx.wait_storecnt0()
+            hx.lstore(sm + X8LO + rr * H + bc * 32, fx.Vector.from_elements(words[:4], I32), align=16)
+            hx.lstore(sm + X8LO + rr * H + bc * 32 + 16, fx.Vector.from_elements(words[4:], I32), align=16)
+            hx.lstore(sm + X8LS + rr * (H // 32) + bc, code.to(fx.Int8))
     hx.bar()
 
 
 @ASTRewriter.transform
-def x8_self_split(c, TR):
-    """(yf_perf_x8split, TR > 14) x8_self for this shared CTA's own rows only: rows jsh + 16 q (q < ceil(TR / 16)), the rows
-    whose LL flag it puts (x8_flag); every element's arithmetic is x8_self's (bit-identical words / codes). The rows' rstd at
-    LDS X8LO + 4 q. c: t w l sm x1g part2 pflag ptag nw norm_eps x8 xs jsh."""
-    t, w, l, sm, jsh = c["t"], c["w"], c["l"], c["sm"], c["jsh"]
-    NQ = (TR + 15) // 16
-    hx.wait_flags(c["pflag"], NOWN, c["ptag"], w, l, 13, backoff=True)
-    hx.bar()
-    for p in range_constexpr((NQ + 7) // 8):
-        q = rowoff(w, p)
-        rq = jsh + q * 16
-        wr = fx.min(rq, I32(TR - 1))
-        pv = [hx.gload(c["part2"] + i64(((l + 32 * k) * MRW(TR) + wr) * 32 + 25) * 4, F32) for k in range(NOWN // 32)]
-        if (q < NQ) & (rq < TR):
-            s = F32(0.0)
-            for k in range_constexpr(NOWN // 32):
-                s = s + pv[k]
-            for o in range_constexpr(5):
-                s = s + s.shuffle_xor(16 >> o, 32)
-            if l == 0:
-                hx.lstore(sm + X8LO + q * 4, rsq(s * F32(1.0 / H) + F32(c["norm_eps"])))
-    hx.bar()
-    NBK = NQ * (H // 32)
-    for it in range_constexpr((NBK + 255) // 256):
-        blk = t + it * 256
-        q = fx.min(blk // (H // 32), I32(NQ - 1))
-        bc = blk % (H // 32)
-        rr = jsh + q * 16
-        if (blk < NBK) & (rr < TR):
-            rs = hx.lload(sm + X8LO + q * 4, F32)
-            xv = [hx.gload(c["x1g"] + i64(rr * H + bc * 32 + 8 * h) * 2, BF16, 8, align=16) for h in range(4)]
-            nv = [hx.gload(c["nw"] + i64(bc * 32 + 8 * h) * 2, BF16, 8, align=16) for h in range(4)]
-            vals = [bf((xv[h][e].to(F32) * rs) * nv[h][e].to(F32)).to(F32) for h in range(4) for e in range(8)]
-            am = F32(0.0)
-            for e in range_constexpr(32):
-                am = fx.max(am, abs(vals[e]))
-            code = e8m0_of(am)
-            words = q8words(vals, inv_pow2(code))
-            hx.stx_dev(c["x8"] + i64(rr * H + bc * 32), fx.Vector.from_elements(words[:4], I32))
-            hx.stx_dev(c["x8"] + i64(rr * H + bc * 32 + 16), fx.Vector.from_elements(words[4:], I32))
-            hx.gstore(c["xs"] + i64(rr * (H // 32) + bc), code.to(fx.Int8), scope="agent", align=1)
-    hx.wait_storecnt0()
-    hx.bar()
-
-
-XHB_CHUNK = 4   # (cN-stk11-draft xhb) xh_out's loop iterations whose loads are issued together (4: 36 VGPRs of loaded rows / weights at most)
-
-
-def _xhb_chunks(nit, xhb):
-    """The iteration indices of xh_out's normalize loop in groups (plain python): xhb <= 1 (off): one iteration a group, i.e. the loop as it was."""
-    g = max(int(xhb), 1)
-    return tuple(tuple(range(c0, min(c0 + g, nit))) for c0 in range(0, nit, g))
-
-
-def _xh_rows(c, TR, its, rsm=None):
-    """(xht) plain python (traced ops): the index math and the x1 / norm-weight loads of xh_out's iterations its (and, with rsm = the rstd words'
-    LDS base, the rstd loads first: the order the loop always had). The x1 / weight loads depend on neither the rstd nor an earlier store, so the
-    first chunk's can be issued ahead of the part2 / rsq phase (xhe: rsm None there, the rstd words are not written yet)."""
-    t, b = c["t"], c["b"]
-    i_ = [t + it * 256 for it in its]
-    ic_ = [fx.min(i, I32(TR * 40 - 1)) for i in i_]   # (x8pre) every lane computes: 4 adjacent lanes share a 32-column block's amax
-    rr_ = [ic // 40 for ic in ic_]
-    cc_ = [b * 320 + (ic % 40) * 8 for ic in ic_]
-    rs_ = [] if rsm is None else [hx.lload(rsm + rr * 4, F32) for rr in rr_]
-    xv_ = [hx.gload(c["x1g"] + i64(rr_[j] * H + cc_[j]) * 2, BF16, 8, align=16) for j in range(len(its))]
-    nv_ = [hx.gload(c["nw"] + i64(cc) * 2, BF16, 8, align=16) for cc in cc_]
-    return i_, ic_, rr_, cc_, xv_, nv_, rs_
-
-
-@ASTRewriter.transform
-def xh_out(c, TR, xhb=0, xhe=False):
+def xh_out(c, TR):
     """(fx-v3) the last layer's head input xh = bf(x1 rstd nw) (front_C's normed rows, as the attention front of the last
     layer wrote it) from the TP2 owners' x1 + square-sum partials: CTA b < 16 its 320 cols. c: t b w l sm x1g part2
     pflag ptag nw norm_eps xh."""
     t, b, w, l, sm = c["t"], c["b"], c["w"], c["l"], c["sm"]
     hx.wait_flags(c["pflag"], NOWN, c["ptag"], w, l, 13, backoff=True)
     hx.bar()
-    XCH = _xhb_chunks((TR * 40 + 255) // 256, xhb)
-    PRE = None
-    if fx.const_expr(bool(xhe) and int(xhb) > 1):   # (xht) chunk 0's x1 / norm-weight loads under the part2 loads' round trip (past the flags: x1 is published)
-        PRE = _xh_rows(c, TR, XCH[0])
-    for p in range_constexpr(PASSES(TR)):   # (c2) rows 8.. a second pass of the waves
-        wr = fx.min(rowoff(w, p), I32(TR - 1))
-        pv = [hx.gload(c["part2"] + i64(((l + 32 * k) * MRW(TR) + wr) * 32 + 25) * 4, F32) for k in range(NOWN // 32)]
-        if rowoff(w, p) < TR:
-            s = F32(0.0)
-            for k in range_constexpr(NOWN // 32):
-                s = s + pv[k]
-            for o in range_constexpr(5):
-                s = s + s.shuffle_xor(16 >> o, 32)
-            if l == 0:
-                hx.lstore(sm + 6144 + rowoff(w, p) * 4, rsq(s * F32(1.0 / H) + F32(c["norm_eps"])))
+    wr = fx.min(w, I32(TR - 1))
+    pv = [hx.gload(c["part2"] + i64(((l + 32 * k) * 8 + wr) * 32 + 25) * 4, F32) for k in range(NOWN // 32)]
+    if w < TR:
+        s = F32(0.0)
+        for k in range_constexpr(NOWN // 32):
+            s = s + pv[k]
+        for o in range_constexpr(5):
+            s = s + s.shuffle_xor(16 >> o, 32)
+        if l == 0:
+            hx.lstore(sm + 6144 + w * 4, rsq(s * F32(1.0 / H) + F32(c["norm_eps"])))
     hx.bar()
-    X8O = HF.x8off(TR)   # (x8pre) the MXFP8 rows sit past the head input's 16 (TR > 16: 32) bf16 rows
-    # (cN-stk11-draft xhb) the iterations in groups of xhb (xhb <= 1: one a group = the loop as it was): a group's loads (rstd, x1 row, norm
-    # weight) are issued together, then its normalize + quantize + stores. An iteration's loads cannot move above the previous
-    # iteration's xh stores (no alias proof), so one at a time each paid a load round trip; same loads, arithmetic, stores.
-    for ch in range_constexpr(len(XCH)):
-        its = XCH[ch]
-        if fx.const_expr(bool(xhe) and int(xhb) > 1 and ch == 0):
-            i_, ic_, rr_, cc_, xv_, nv_, rs_ = PRE
-            rs_ = [hx.lload(sm + 6144 + rr * 4, F32) for rr in rr_]   # (the rstd words are LDS: read past the phase's barrier above)
-        else:
-            i_, ic_, rr_, cc_, xv_, nv_, rs_ = _xh_rows(c, TR, its, sm + 6144)
-        for j in range_constexpr(len(its)):
-            i, ic, rr, cc, rs, xv, nv = i_[j], ic_[j], rr_[j], cc_[j], rs_[j], xv_[j], nv_[j]
-            o8 = [bf((xv[e].to(F32) * rs) * nv[e].to(F32)) for e in range(8)]
-            vals = [o8[e].to(F32) for e in range(8)]   # (x8pre) the head's quantization of these 8 columns (head_once_r8)
-            am = F32(0.0)
-            for e in range_constexpr(8):
-                am = fx.max(am, abs(vals[e]))
-            am = fx.max(am, am.shuffle_xor(1, 32))
-            am = fx.max(am, am.shuffle_xor(2, 32))
-            code = HF._e8m0_of(am)
-            inv = ((I32(254) - code) << 23).bitcast(F32)
-            cl = [fx.min(fx.max(vals[e] * inv, F32(-448.0)), F32(448.0)) for e in range(8)]
-            q8 = []
-            for k in range_constexpr(2):
-                lo = hx.cvt_pk_fp8_w(I32(0), cl[4 * k], cl[4 * k + 1], False)
-                q8.append(hx.cvt_pk_fp8_w(lo, cl[4 * k + 2], cl[4 * k + 3], True))
-            if i < TR * 40:
-                hx.stx_dev(c["xh"] + i64(rr * H + cc) * 2, fx.Vector.from_elements(o8, BF16))
-                hx.stx_dev(c["xh"] + i64(X8O) + i64(rr * H + cc), fx.Vector.from_elements(q8, I32))
-                if (ic % 4) == 0:
-                    hx.gstore(c["xh"] + i64(X8O + 16 * ((TR + 15) // 16) * H) + i64(rr * (H // 32) + cc // 32), code.to(fx.Int8), scope="agent", align=1)
+    assert TR <= 16   # (x8pre) the MXFP8 rows sit past 16 bf16 rows of the head input
+    for it in range_constexpr((TR * 40 + 255) // 256):
+        i = t + it * 256
+        ic = fx.min(i, I32(TR * 40 - 1))   # (x8pre) every lane computes: 4 adjacent lanes share a 32-column block's amax
+        rr = ic // 40
+        cc = b * 320 + (ic % 40) * 8
+        rs = hx.lload(sm + 6144 + rr * 4, F32)
+        xv = hx.gload(c["x1g"] + i64(rr * H + cc) * 2, BF16, 8, align=16)
+        nv = hx.gload(c["nw"] + i64(cc) * 2, BF16, 8, align=16)
+        o8 = [bf((xv[e].to(F32) * rs) * nv[e].to(F32)) for e in range(8)]
+        vals = [o8[e].to(F32) for e in range(8)]   # (x8pre) the head's quantization of these 8 columns (head_once_r8)
+        am = F32(0.0)
+        for e in range_constexpr(8):
+            am = fx.max(am, abs(vals[e]))
+        am = fx.max(am, am.shuffle_xor(1, 32))
+        am = fx.max(am, am.shuffle_xor(2, 32))
+        code = HF._e8m0_of(am)
+        inv = ((I32(254) - code) << 23).bitcast(F32)
+        cl = [fx.min(fx.max(vals[e] * inv, F32(-448.0)), F32(448.0)) for e in range(8)]
+        q8 = []
+        for k in range_constexpr(2):
+            lo = hx.cvt_pk_fp8_w(I32(0), cl[4 * k], cl[4 * k + 1], False)
+            q8.append(hx.cvt_pk_fp8_w(lo, cl[4 * k + 2], cl[4 * k + 3], True))
+        if i < TR * 40:
+            hx.stx_dev(c["xh"] + i64(rr * H + cc) * 2, fx.Vector.from_elements(o8, BF16))
+            hx.stx_dev(c["xh"] + i64(HF.X8OFF) + i64(rr * H + cc), fx.Vector.from_elements(q8, I32))
+            if (ic % 4) == 0:
+                hx.gstore(c["xh"] + i64(HF.X8OFF + 16 * H) + i64(rr * (H // 32) + cc // 32), code.to(fx.Int8), scope="agent", align=1)
     hx.wait_storecnt0()

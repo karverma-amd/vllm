@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-# Ported from ROCm/ATOM e136fee24 (pull request 4540): atom/models/deepseek_v41/mono/gfx1250/kernels/head.py
+# Ported from ROCm/ATOM c7217c23f (pull request 4542): atom/models/deepseek_v41/mono/gfx1250/kernels/head.py
 # ruff: noqa
 # fmt: off
 """The vocab-sharded LM head of one TP rank.
@@ -53,6 +53,13 @@ def tpc_of(nt):
             return c
 
 
+def nr_x(nsw, hnb):
+    """(h1x) ring depth of a one-tile wave: the deepest of 10, 8, 5, 4, 2, 1 steps dividing nsw within the hnb units a wave holds."""
+    for r in (10, 8, 5, 4, 2, 1):
+        if nsw % r == 0 and r <= hnb:
+            return r
+
+
 def nr_of(nsw):
     """(hpart) ring depth in K steps: 4 (the TP4 head's) when it divides a wave's NSW K steps, else the next that does."""
     for r in (4, 5, 2, 1):
@@ -63,47 +70,9 @@ def nr_of(nsw):
 TPC_T = tpc_of(NT)                       # (hpart) the target head's tiles a CTA
 KP_T = 8 * TW_H // TPC_T                 # (hpart) its K parts a tile group (TP4: 2; TP8: 4)
 HNB = TW_H * nr_of(NS8 // KP_T)          # (hpart) units in flight a wave (TP4: 8, unchanged; TP8: 10)
+assert TPC_T in (4, 8), TPC_T
+TW_X = TPC_T // 4                        # (h1x) the target head's tiles a wave: K parts stay 2 (TP4: 2 tiles; TP8: 1 tile, TPC 4), the original per-tile sum order
 LDS8 = HRB + 8 * HNB * HSL       # (hda8) the head's LDS (launch smem >= this; the residual keep at 294912 untouched)
-def hnb(MTH):
-    """(c8) Ring units in flight a wave: HNB up to 32 rows (MTH <= 2); past it (MTH 3: the x rows are 254 KB) one K step of TW units
-    so the head's LDS (x rows + 8 rings) stays under the 320 KB."""
-    return HNB if MTH <= 2 else 4
-
-
-HEAD_LDS_CAP = 327680 - 16   # (c16) the CU's LDS less the helpers' wake word: a head whose x rows + rings do not fit runs its K in phases (head_once_r8p)
-HP_TW = 2                    # (c16) the phased head's wave groups (head_once_r8's TW)
-HP_NPH = 5                   # (c16) K phases: 4 K128 steps of each wave's K part (NS8 / HP_TW = 20 steps) a phase
-HP_SP = NS8 // HP_TW // HP_NPH
-HP_XSL = HP_TW * HP_SP * 128 + 16   # (c16) LDS row stride of a phase's x slab: the 2 K parts' SP steps, then 16 B padding
-HP_CSL = HP_TW * HP_SP * 4          # (c16) a row's E8M0 codes of a phase (2 K parts x SP steps x 4 B)
-
-
-def head_geom(QR):
-    """(c4) The head's row groups: MTH 16-row WMMA N tiles (1 up to 16 rows, the c1 / c2 values), the LDS offsets of the MXFP8 x
-    rows' codes (XC) and of the weight rings (HRB), and the launch's LDS need (LDS).
-    (c16) Past the CU's LDS (MTH >= 4: 64+ rows, the whole K of every row does not fit): the K-phased layout of head_once_r8p -- a slab of
-    one phase's x columns (HP_XSL a row), its codes (HP_CSL a row), the rings; fewer than that of MTH <= 3 is unchanged."""
-    MTH = (QR + 15) // 16
-    XC = MTH * 16 * XS8
-    HR = (XC + MTH * 16 * (HID // 32) + 255) // 256 * 256
-    if HR + 8 * hnb(MTH) * HSL > HEAD_LDS_CAP:
-        XC = MTH * 16 * HP_XSL
-        HR = (XC + MTH * 16 * HP_CSL + 255) // 256 * 256
-    return MTH, XC, HR, HR + 8 * hnb(MTH) * HSL
-
-
-def head_nph(QR):
-    """(c16) K phases of the head for QR rows: 1 = whole K resident (up to 48 rows, the c1..c8 head), else HP_NPH."""
-    MTH = (QR + 15) // 16
-    full = (MTH * 16 * XS8 + MTH * 16 * (HID // 32) + 255) // 256 * 256 + 8 * hnb(MTH) * HSL
-    return 1 if full <= HEAD_LDS_CAP else HP_NPH
-
-
-def x8off(QR):
-    """(c4) Bytes of the head input's bf16 rows (16 rows, or 32 past 16) = where its MXFP8 rows start."""
-    return ((QR + 15) // 16) * 16 * HID * 2
-
-
 X8OFF = 16 * HID * 2             # (x8pre) the MXFP8 x rows past 16 bf16 rows of the head input: [16][HID] FP8, then [16][HID // 32] E8M0
 
 
@@ -121,18 +90,13 @@ def head_once_r8(x, wb, out, t, l, w, sm, b, D, TW, QR=16, TPC=8):
     K128 steps), A = the packed FP8 weights (D-deep ring, non-temporal), B = the x8 fragment from LDS (reused for the TW
     tiles), partials of the TW waves of a group reduced through LDS (as head_once_r)."""
     assert TW == 1 or (TPC in (1, 2, 4, 8) and (8 * TW) % TPC == 0), TPC
-    assert TW != 1 or TPC == 8
-    KP = 8 * TW // TPC if TW != 1 else 1   # (hpart) K parts a tile group: the 8 waves are 8 / KP groups of KP waves; TPC = TW x 8 / KP tiles a CTA
+    assert TW != 1 or TPC in (4, 8), TPC
+    KP = 8 * TW // TPC   # (hpart) K parts a tile group: the 8 waves are 8 / KP groups of KP waves; TPC = TW x 8 / KP tiles a CTA (TW 1, TPC 8: KP 1)
     NSW = NS8 // KP
     NR = nr_of(NSW) if KP != TW else 4      # (hpart) ring depth in K steps (TP4 / KP == TW: 4, as before)
+    if TW == 1 and KP == 2:   # (h1x) one tile a wave, its K in 2 parts: as many steps in flight as the 2-tile waves' HNB units
+        NR = nr_x(NSW, HNB)
     HNBL = TW * NR
-    MTH, XC8_, HRB_, _ = head_geom(QR)   # (c4) the head's row groups: MTH 16-row WMMA N tiles (MTH 1 = the c1 / c2 / TP8 code, unchanged)
-    HNB_ = hnb(MTH)
-    X8OFF_ = x8off(QR)
-    if MTH > 1:   # (c4) rows 16..: the multi-row-group loop below keeps the TW K parts a group (no hpart cut): TPC 8, KP == TW; its ring depth from hnb(MTH)
-        assert KP == TW and TPC == 8, ("head: MTH > 1 needs the TP4 tile / K-part cut", KP, TW, TPC)
-        NR = HNB_ // TW
-        HNBL = HNB_
     t = hx.opaque_v(t)
     l = hx.opaque_v(l)
     w = hx.opaque_v(w)
@@ -142,9 +106,9 @@ def head_once_r8(x, wb, out, t, l, w, sm, b, D, TW, QR=16, TPC=8):
     tiles = [(b * TPC + grp * TW + i) % NT for i in range(TW)]
     wt = [wb + i64(tiles[i]) * (NS8 * BLK8) + i64(kq * NSW) * BLK8 for i in range(TW)]
 
-    # (hda8) the weight ring: unit (step s, tile i) in slot (s TW + i) % HNBL; the first HNBL // TW steps issued before x
-    assert HNBL % TW == 0 and NSW >= HNBL // TW and HNBL <= HNB_
-    ring = sm + HRB_ + w * (HNBL * HSL)
+    # (hda8) the weight ring: unit (step s, tile i) in slot (s TW + i) % HNB; the first HNB // TW steps issued before x
+    assert HNBL % TW == 0 and NSW >= HNBL // TW and HNBL <= HNB
+    ring = sm + HRB + w * (HNBL * HSL)
 
     def issA(slot, i, s):
         u = wt[i] + i64(s) * BLK8
@@ -152,7 +116,7 @@ def head_once_r8(x, wb, out, t, l, w, sm, b, D, TW, QR=16, TPC=8):
             hx.async_to_lds_b128(u + i64(cq * 512) + i64(l * 16), slot + cq * 512 + l * 16, 1)
         hx.async_to_lds_b128(u + i64(2048) + i64(fx.min(l, I32(3)) * 16), slot + 2048 + fx.min(l, I32(3)) * 16, 1)   # (cpol 1: non-temporal, as the product head and shA)
 
-    NX8 = QR * (HID // 16 + HID // 32 // 16)   # (QR rows; rows 16.. of a MTH = 2 build)   # (x8pre) 16-byte copies: the QR FP8 rows, then their E8M0 code rows
+    NX8 = QR * (HID // 16 + HID // 32 // 16)   # (x8pre) 16-byte copies: the QR FP8 rows, then their E8M0 code rows
     for it in range((NX8 + 255) // 256):   # (x8pre) the producer's MXFP8 rows -> LDS (before the ring: they land first)
         j = fx.min(t + it * 256, I32(NX8 - 1))
         isc = j >= I32(QR * (HID // 16))
@@ -161,204 +125,61 @@ def head_once_r8(x, wb, out, t, l, w, sm, b, D, TW, QR=16, TPC=8):
         k = j - I32(QR * (HID // 16))
         kr = k // (HID // 32 // 16)
         kc = k % (HID // 32 // 16)
-        g = isc.select(i64(16 * MTH * HID) + i64(kr * (HID // 32) + kc * 16), i64(jr * HID + jc * 16))
-        ld = isc.select(XC8_ + kr * (HID // 32) + kc * 16, jr * XS8 + jc * 16)
-        hx.async_to_lds_b128(x + i64(X8OFF_) + g, sm + ld)
+        g = isc.select(i64(16 * HID) + i64(kr * (HID // 32) + kc * 16), i64(jr * HID + jc * 16))
+        ld = isc.select(XC8 + kr * (HID // 32) + kc * 16, jr * XS8 + jc * 16)
+        hx.async_to_lds_b128(x + i64(X8OFF) + g, sm + ld)
     for s_ in range_constexpr(HNBL // TW):
         for i in range_constexpr(TW):
             issA(ring + (s_ * TW + i) * HSL, i, s_)
     rocdl.s_wait_asynccnt(HNBL * 5)   # (x8pre) this lane's x8 copies landed (the ring's HNB units may still be in flight)
     hx.bar()   # (x8pre) every lane's copies: the CTA's MXFP8 x rows in LDS (xh_out quantized them; no per-CTA loop)
-    if fx.const_expr(MTH == 1):
-        acc = [fx.Vector.filled(8, 0.0, F32) for _ in range(TW)]
-        xr = sm + (l % 16) * XS8 + (l // 16) * 16
-        assert NSW % D == 0
-        nbad = I32(0)
-        for s0 in range(0, NSW, NR):   # (runtime loop of NSW / NR, the ring's NR steps unrolled inside)
-            for d in range_constexpr(NR):
-                s = s0 + d
-                ks = kq * NSW + s
-                bp = [hx.lload(xr + ks * 128 + c * 32, I32, 4) for c in range(4)]
-                bv = fx.Vector.from_elements([bp[c][e] for c in range(4) for e in range(4)], I32)
-                sb = hx.lload(sm + XC8 + (l % 16) * (HID // 32) + ks * 4, I32)
-                rocdl.s_wait_asynccnt((HNBL - TW) * 5)   # (this step's TW units landed: the later HNBL - TW still in flight)
-                a = []
-                for i in range_constexpr(TW):
-                    slot = ring + (d * TW + i) * HSL
-                    parts = [hx.lload(slot + l * 64 + c * 16, I32, 4) for c in range(4)]
-                    sa = hx.lload(slot + 2048 + (l % 16) * 4, I32)
-                    a.append((fx.Vector.from_elements([parts[c][e] for c in range(4) for e in range(4)], I32), sa))
-                for i in range_constexpr(TW):
-                    acc[i] = hx.wmma_mx(a[i][0], a[i][1], bv, sb, acc[i])
-                llvm.inline_asm(None, [], "s_wait_dscnt 0x0", "~{memory}", has_side_effects=True)   # (the ring slots read)
-                sp = fx.min(s + NR, I32(NSW - 1))   # (the last NR steps re-issue step NSW - 1, unused: a constant wait count)
-                for i in range_constexpr(TW):
-                    issA(ring + (d * TW + i) * HSL, i, sp)
-                hx.intrin(None, "llvm.amdgcn.sched.barrier", [fx.Int32(0)])
-        rocdl.s_wait_asynccnt(0)   # (the clamped re-issues drained before the LDS is reused)
-        if fx.const_expr(TW == 1):
-            if b * 8 + w < NT:
-                for e in range_constexpr(8):
-                    hx.gstore(out + (i64(l % 16) * VR + i64(tiles[0] * 16 + (l // 16) * 8 + e)) * 4, acc[0][e])
-        else:
-            hx.bar()
-            gbase = sm + grp * (TW * KP * 32 * 32)
+    acc = [fx.Vector.filled(8, 0.0, F32) for _ in range(TW)]
+    xr = sm + (l % 16) * XS8 + (l // 16) * 16
+    assert NSW % D == 0
+    nbad = I32(0)
+    for s0 in range(0, NSW, NR):   # (runtime loop of NSW / NR, the ring's NR steps unrolled inside)
+        for d in range_constexpr(NR):
+            s = s0 + d
+            ks = kq * NSW + s
+            bp = [hx.lload(xr + ks * 128 + c * 32, I32, 4) for c in range(4)]
+            bv = fx.Vector.from_elements([bp[c][e] for c in range(4) for e in range(4)], I32)
+            sb = hx.lload(sm + XC8 + (l % 16) * (HID // 32) + ks * 4, I32)
+            rocdl.s_wait_asynccnt((HNBL - TW) * 5)   # (this step's TW units landed: the later HNBL - TW still in flight)
+            a = []
             for i in range_constexpr(TW):
-                hx.lstore(gbase + ((i * KP + kq) * 32 + l) * 32, acc[i])
-            hx.bar()
-            tile = b * TPC + grp * TW + kq
-            if fx.const_expr(KP > TW):   # (hpart) the group's first TW waves each finish one tile (sum of its KP K parts)
-                fin = (kq < TW) & (tile < NT)
-            else:
-                fin = tile < NT
-            if fin:
-                sacc = hx.lload(gbase + ((kq * KP + 0) * 32 + l) * 32, F32, 8)
-                for q in range_constexpr(1, KP):
-                    sacc = sacc + hx.lload(gbase + ((kq * KP + q) * 32 + l) * 32, F32, 8)
-                for e in range_constexpr(8):
-                    hx.gstore(out + (i64(l % 16) * VR + i64(tile * 16 + (l // 16) * 8 + e)) * 4, sacc[e])
-
-    else:   # (c4) rows 16.. (MTH x 16-row N tiles): the ring's A weights are loaded once a step and multiplied with every row group's x fragment
-        acc = [[fx.Vector.filled(8, 0.0, F32) for _ in range(TW)] for _ in range(MTH)]
-        assert NSW % D == 0
-        NR = HNB_ // TW
-        for s0 in range(0, NSW, NR):
-            for d in range_constexpr(NR):
-                s = s0 + d
-                ks = kq * NSW + s
-                bvs = []
-                sbs = []
-                for m in range_constexpr(MTH):
-                    xr_m = sm + (l % 16 + 16 * m) * XS8 + (l // 16) * 16
-                    bp = [hx.lload(xr_m + ks * 128 + c * 32, I32, 4) for c in range(4)]
-                    bvs.append(fx.Vector.from_elements([bp[c][e] for c in range(4) for e in range(4)], I32))
-                    sbs.append(hx.lload(sm + XC8_ + (l % 16 + 16 * m) * (HID // 32) + ks * 4, I32))
-                rocdl.s_wait_asynccnt((HNB_ - TW) * 5)
-                a = []
-                for i in range_constexpr(TW):
-                    slot = ring + (d * TW + i) * HSL
-                    parts = [hx.lload(slot + l * 64 + c * 16, I32, 4) for c in range(4)]
-                    sa = hx.lload(slot + 2048 + (l % 16) * 4, I32)
-                    a.append((fx.Vector.from_elements([parts[c][e] for c in range(4) for e in range(4)], I32), sa))
-                for m in range_constexpr(MTH):
-                    for i in range_constexpr(TW):
-                        acc[m][i] = hx.wmma_mx(a[i][0], a[i][1], bvs[m], sbs[m], acc[m][i])
-                llvm.inline_asm(None, [], "s_wait_dscnt 0x0", "~{memory}", has_side_effects=True)
-                sp = fx.min(s + NR, I32(NSW - 1))
-                for i in range_constexpr(TW):
-                    issA(ring + (d * TW + i) * HSL, i, sp)
-                hx.intrin(None, "llvm.amdgcn.sched.barrier", [fx.Int32(0)])
-        rocdl.s_wait_asynccnt(0)
-        for m in range_constexpr(MTH):
-            if fx.const_expr(TW == 1):
-                if b * 8 + w < NT:
-                    for e in range_constexpr(8):
-                        hx.gstore(out + (i64(l % 16 + 16 * m) * VR + i64(tiles[0] * 16 + (l // 16) * 8 + e)) * 4, acc[m][0][e])
-            else:
-                hx.bar()
-                gbase = sm + grp * (TW * TW * 32 * 32)
-                for i in range_constexpr(TW):
-                    hx.lstore(gbase + ((i * TW + kq) * 32 + l) * 32, acc[m][i])
-                hx.bar()
-                tile = b * 8 + grp * TW + kq
-                if tile < NT:
-                    sacc = hx.lload(gbase + ((kq * TW + 0) * 32 + l) * 32, F32, 8)
-                    for q in range_constexpr(1, TW):
-                        sacc = sacc + hx.lload(gbase + ((kq * TW + q) * 32 + l) * 32, F32, 8)
-                    for e in range_constexpr(8):
-                        hx.gstore(out + (i64(l % 16 + 16 * m) * VR + i64(tile * 16 + (l // 16) * 8 + e)) * 4, sacc[e])
-
-@ASTRewriter.transform
-def head_once_r8p(x, wb, out, t, l, w, sm, b, D, TW, QR=16):
-    """(c16) head_once_r8 for QR rows whose x rows do not fit the LDS whole (head_nph > 1): the same MXFP8 WMMA head, the x rows staged in
-    HP_NPH K phases -- phase ph holds columns [(kq NSW + ph HP_SP) 128, + HP_SP 128) of every row for each K part kq (a wave reads its own
-    part), the codes of those steps -- through one slab (every wave done with the slab: a barrier; the slab copy waits every async copy).
-    The weight ring and the accumulation (acc [MTH][TW]) as head_once_r8's MTH > 1 path; the reduce through LDS past the last phase."""
-    assert TW == HP_TW
-    NSW = NS8 // TW
-    MTH, XCB, HRB_, _ = head_geom(QR)
-    HNB_ = hnb(MTH)
-    X8OFF_ = x8off(QR)
-    SP, NPH = HP_SP, HP_NPH
-    assert NSW == SP * NPH
-    t = hx.opaque_v(t)
-    l = hx.opaque_v(l)
-    w = hx.opaque_v(w)
-    b = hx.opaque_s(b)
-    kq = w % TW
-    grp = w // TW
-    tiles = [(b * 8 + grp * TW + i) % NT for i in range(TW)]
-    wt = [wb + i64(tiles[i]) * (NS8 * BLK8) + i64(kq * NSW) * BLK8 for i in range(TW)]
-    assert HNB_ % TW == 0 and NSW >= HNB_ // TW
-    NR = HNB_ // TW
-    assert SP % NR == 0
-    ring = sm + HRB_ + w * (HNB_ * HSL)
-
-    def issA(slot, i, s):
-        u = wt[i] + i64(s) * BLK8
-        for cq in range_constexpr(4):
-            hx.async_to_lds_b128(u + i64(cq * 512) + i64(l * 16), slot + cq * 512 + l * 16, 1)
-        hx.async_to_lds_b128(u + i64(2048) + i64(fx.min(l, I32(3)) * 16), slot + 2048 + fx.min(l, I32(3)) * 16, 1)
-
-    NXR = QR * TW * (SP * 128 // 16)   # 16-byte copies of one phase's x slab: QR rows x TW parts x SP steps x 128 B
-    NXC = QR * TW                      # ... and its codes: one 16-byte copy (SP steps x 4 B) a (row, part)
-    for s_ in range_constexpr(HNB_ // TW):
-        for i in range_constexpr(TW):
-            issA(ring + (s_ * TW + i) * HSL, i, s_)
-    acc = [[fx.Vector.filled(8, 0.0, F32) for _ in range(TW)] for _ in range(MTH)]
-    for ph in range(NPH):   # (runtime loop: one copy of the phase's code)
-        if ph > 0:
-            hx.bar()   # every wave's reads of the previous slab
-        for it in range((NXR + NXC + 255) // 256):
-            j = fx.min(t + it * 256, I32(NXR + NXC - 1))
-            isc = j >= I32(NXR)
-            jj = isc.select(j - I32(NXR), j)
-            per = SP * 128 // 16
-            r_ = isc.select(jj // TW, jj // (TW * per))
-            kq_ = isc.select(jj % TW, (jj % (TW * per)) // per)
-            c_ = jj % per
-            g = isc.select(i64(16 * MTH * HID) + i64(r_ * (HID // 32) + (kq_ * NSW + ph * SP) * 4), i64(r_ * HID) + i64((kq_ * NSW + ph * SP) * 128 + c_ * 16))
-            ld = isc.select(XCB + r_ * HP_CSL + kq_ * (SP * 4), r_ * HP_XSL + kq_ * (SP * 128) + c_ * 16)
-            hx.async_to_lds_b128(x + i64(X8OFF_) + g, sm + ld)
-        rocdl.s_wait_asynccnt(0)   # the slab (and the ring's units in flight: they land anyway)
-        hx.bar()
-        for s0 in range(0, SP, NR):   # (runtime loop, the ring's NR steps unrolled inside)
-            for d in range_constexpr(NR):
-                sl = s0 + d
-                s = ph * SP + sl
-                rocdl.s_wait_asynccnt((HNB_ - TW) * 5)
-                a = []
-                for i in range_constexpr(TW):
-                    slot = ring + (d * TW + i) * HSL
-                    parts = [hx.lload(slot + l * 64 + c * 16, I32, 4) for c in range(4)]
-                    sa = hx.lload(slot + 2048 + (l % 16) * 4, I32)
-                    a.append((fx.Vector.from_elements([parts[c][e] for c in range(4) for e in range(4)], I32), sa))
-                for m in range_constexpr(MTH):   # (c16 spill) one M tile's x operand live at a time: MTH >= 5 held every tile's (16 + 1) VGPRs next to acc [MTH][TW] and spilled (TR 66: 2240 scratch ops)
-                    xr_m = sm + (l % 16 + 16 * m) * HP_XSL + kq * (SP * 128) + (l // 16) * 16
-                    bp = [hx.lload(xr_m + sl * 128 + c * 32, I32, 4) for c in range(4)]
-                    bv_m = fx.Vector.from_elements([bp[c][e] for c in range(4) for e in range(4)], I32)
-                    sb_m = hx.lload(sm + XCB + (l % 16 + 16 * m) * HP_CSL + kq * (SP * 4) + sl * 4, I32)
-                    for i in range_constexpr(TW):
-                        acc[m][i] = hx.wmma_mx(a[i][0], a[i][1], bv_m, sb_m, acc[m][i])
-                llvm.inline_asm(None, [], "s_wait_dscnt 0x0", "~{memory}", has_side_effects=True)
-                sp = fx.min(s + NR, I32(NSW - 1))
-                for i in range_constexpr(TW):
-                    issA(ring + (d * TW + i) * HSL, i, sp)
-                hx.intrin(None, "llvm.amdgcn.sched.barrier", [fx.Int32(0)])
-    rocdl.s_wait_asynccnt(0)
-    for m in range_constexpr(MTH):
-        hx.bar()
-        gbase = sm + grp * (TW * TW * 32 * 32)
-        for i in range_constexpr(TW):
-            hx.lstore(gbase + ((i * TW + kq) * 32 + l) * 32, acc[m][i])
-        hx.bar()
-        tile = b * 8 + grp * TW + kq
-        if tile < NT:
-            sacc = hx.lload(gbase + ((kq * TW + 0) * 32 + l) * 32, F32, 8)
-            for q in range_constexpr(1, TW):
-                sacc = sacc + hx.lload(gbase + ((kq * TW + q) * 32 + l) * 32, F32, 8)
+                slot = ring + (d * TW + i) * HSL
+                parts = [hx.lload(slot + l * 64 + c * 16, I32, 4) for c in range(4)]
+                sa = hx.lload(slot + 2048 + (l % 16) * 4, I32)
+                a.append((fx.Vector.from_elements([parts[c][e] for c in range(4) for e in range(4)], I32), sa))
+            for i in range_constexpr(TW):
+                acc[i] = hx.wmma_mx(a[i][0], a[i][1], bv, sb, acc[i])
+            llvm.inline_asm(None, [], "s_wait_dscnt 0x0", "~{memory}", has_side_effects=True)   # (the ring slots read)
+            sp = fx.min(s + NR, I32(NSW - 1))   # (the last NR steps re-issue step NSW - 1, unused: a constant wait count)
+            for i in range_constexpr(TW):
+                issA(ring + (d * TW + i) * HSL, i, sp)
+            hx.intrin(None, "llvm.amdgcn.sched.barrier", [fx.Int32(0)])
+    rocdl.s_wait_asynccnt(0)   # (the clamped re-issues drained before the LDS is reused)
+    if fx.const_expr(KP == 1):
+        if b * 8 + w < NT:
             for e in range_constexpr(8):
-                hx.gstore(out + (i64(l % 16 + 16 * m) * VR + i64(tile * 16 + (l // 16) * 8 + e)) * 4, sacc[e])
+                hx.gstore(out + (i64(l % 16) * VR + i64(tiles[0] * 16 + (l // 16) * 8 + e)) * 4, acc[0][e])
+    else:
+        hx.bar()
+        gbase = sm + grp * (TW * KP * 32 * 32)
+        for i in range_constexpr(TW):
+            hx.lstore(gbase + ((i * KP + kq) * 32 + l) * 32, acc[i])
+        hx.bar()
+        tile = b * TPC + grp * TW + kq
+        if fx.const_expr(KP > TW):   # (hpart) the group's first TW waves each finish one tile (sum of its KP K parts)
+            fin = (kq < TW) & (tile < NT)
+        else:
+            fin = tile < NT
+        if fin:
+            sacc = hx.lload(gbase + ((kq * KP + 0) * 32 + l) * 32, F32, 8)
+            for q in range_constexpr(1, KP):
+                sacc = sacc + hx.lload(gbase + ((kq * KP + q) * 32 + l) * 32, F32, 8)
+            for e in range_constexpr(8):
+                hx.gstore(out + (i64(l % 16) * VR + i64(tile * 16 + (l // 16) * 8 + e)) * 4, sacc[e])
 
 
 def geom(TW, NPH):

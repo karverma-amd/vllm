@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-# Ported from ROCm/ATOM e136fee24 (pull request 4540): atom/models/deepseek_v41/mono/gfx1250/kernels/index_score.py
+# Ported from ROCm/ATOM c7217c23f (pull request 4542): atom/models/deepseek_v41/mono/gfx1250/kernels/index_score.py
 # ruff: noqa
 # fmt: off
 """The indexer's scores (FULL layers; REINDEX the same over the candidate table's compacted columns).
@@ -24,7 +24,7 @@ from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import device as hx
 from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import dims as D
 from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import index_plan as IP
 from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import topk as TK
-from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels.attention import kv_rec_of, CTAS, T
+from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels.attention import CTAS, T
 
 F32, I32, I64 = fx.Float32, fx.Int32, fx.Int64
 HEADS, DIM = D.INDEX_HEADS, D.INDEX_DIM
@@ -76,28 +76,6 @@ def stage_q_slots(c, sm, t, rows):
     if fx.const_expr(c["ifp4"]):
         hx.lstore(sm + O_Q + su * (HEADS * DIM) + QS_OFF + hu * 4, sv)
     hx.lstore(sm + O_W + su * (HEADS * 4) + hu * 4, wv)
-
-
-def fp8_key(c, flat, l):
-    """(plain python) FP8 key row flat's B operand for lane l (its 64 bytes: dims 16 j .. 16 j + 15, j = l // 16 + 2 cc)
-    and its fp32 power-of-two scale. The product's plane: 8-row tiles of 1056 B (dims 16 j .. of tile row tt at
-    128 j + 16 tt, the scales at 1024 + 4 tt). vLLM's indexer K cache (kv_rec builds): flat = block * rpp + p, a block of
-    rpp = 1 << msh keys at iplane + block * istr, 16-key x 16-dim value tiles (dims 16 j .. of key p at
-    (p // 16) 2048 + 256 j + 16 (p % 16)), then the keys' scales at 128 rpp + 4 p."""
-    if kv_rec_of(c):
-        f = I32(flat)
-        sh = c["msh"]
-        off = f & ((I32(1) << sh) - 1)
-        kbase = c["iplane"] + i64(f >> sh) * c["istr"]
-        kval = kbase + i64((off // 16) * (16 * DIM) + (off % 16) * 16)
-        kp = [hx.gload(kval + i64(((l // 16) + 2 * cc) * 256), I32, 4) for cc in range(4)]
-        ks = hx.gload(kbase + i64((I32(DIM) << sh) + off * 4), F32)
-    else:
-        kbase = c["iplane"] + (flat // 8) * 1056
-        tt = flat % 8
-        kp = [hx.gload(kbase + i64(((l // 16) + 2 * cc) * 128) + tt * 16, I32, 4) for cc in range(4)]
-        ks = hx.gload(kbase + 1024 + tt * 4, F32)
-    return fx.Vector.from_elements([kp[cc][e] for cc in range(4) for e in range(4)], I32), ks
 
 
 def fp4_key(c, flat, l):
@@ -187,9 +165,9 @@ SCORE_LDS = O_W + 8 * HEADS * 4
 
 
 O_SCNT = SCORE_LDS               # per-row chunk counts [TR]
-O_SRB = O_SCNT + TK.RW * 4          # per-row context, bound and batch slot [TR] each
+O_SRB = O_SCNT + 64 * 4          # per-row context, bound and batch slot [TR] each
 SCORE_RB = 4                     # tasks (rounds) a batch; <= 8 (the O_Q / O_W slots)
-O_PF = O_SRB + 3 * TK.RW * 4        # a batch's key rows [RB][SUB][256] int64
+O_PF = O_SRB + 3 * 64 * 4        # a batch's key rows [RB][SUB][256] int64
 
 
 @ASTRewriter.transform
@@ -303,8 +281,8 @@ def stage_score_any(c, isrx):
     if t < TR:   # the task loop reads the row's context / bound / batch slot from LDS (no dependent global loads)
         hx.lstore(ocnt + t * 4, IP.score_tasks(cxt, TCOLS_))
         hx.lstore(osr + t * 4, cxt)
-        hx.lstore(osr + (TK.RW + t) * 4, bdt)
-        hx.lstore(osr + (2 * TK.RW + t) * 4, qt)
+        hx.lstore(osr + (64 + t) * 4, bdt)
+        hx.lstore(osr + (128 + t) * 4, qt)
     hx.bar()
     # the rows' inclusive chunk prefix in every wave's lanes (rows lane, lane + 32; TR <= 64): no serial LDS walks
     ln = hx.fresh(t) % 32
@@ -316,11 +294,6 @@ def stage_score_any(c, isrx):
     tot0 = hx.lane_gather(inc0, I32(31))
     inc1 = TK.wave_incl_scan(c1, ln) + tot0
     nt = hx.lane_gather(inc1, I32(31))
-    if fx.const_expr(TR > 64):   # (c16) rows 64..: a third lane group
-        c2 = hx.lload(ocnt + fx.min(ln + 64, I32(TR - 1)) * 4, I32)
-        c2 = (ln + 64 < TR).select(c2, I32(0))
-        inc2 = TK.wave_incl_scan(c2, ln) + hx.lane_gather(inc1, I32(31))
-        nt = hx.lane_gather(inc2, I32(31))
     iprod = c["iprod"]
     # a batch of RB of this CTA's tasks (rounds) at a time: their query rows / head weights staged in LDS slots
     # 0..RB-1, every tile's icand then block-table load issued together (2 trips a batch, not 2 a round: a long context
@@ -332,11 +305,7 @@ def stage_score_any(c, isrx):
         p1 = inc1 <= ii
         r = fx.min(TK._popc(TK._ballot(p0)) + TK._popc(TK._ballot(p1)), I32(TR - 1))
         ch = ii - TK.wave_max(fx.max(p0.select(inc0, I32(0)), p1.select(inc1, I32(0))))
-        if fx.const_expr(TR > 64):
-            p2 = inc2 <= ii
-            r = fx.min(TK._popc(TK._ballot(p0)) + TK._popc(TK._ballot(p1)) + TK._popc(TK._ballot(p2)), I32(TR - 1))
-            ch = ii - TK.wave_max(fx.max(fx.max(p0.select(inc0, I32(0)), p1.select(inc1, I32(0))), p2.select(inc2, I32(0))))
-        return r, ch, hx.lload(osr + r * 4, I32), hx.lload(osr + (TK.RW + r) * 4, I32), fx.max(hx.lload(osr + (2 * TK.RW + r) * 4, I32), I32(0))
+        return r, ch, hx.lload(osr + r * 4, I32), hx.lload(osr + (64 + r) * 4, I32), fx.max(hx.lload(osr + (128 + r) * 4, I32), I32(0))
 
     nme = fx.max((nt - b + (CTAS - 1)) // CTAS, I32(0))
     def pages_to_lds(base_i):   # the batch's key rows: compacted column -> real row (REINDEX), -> page -> LDS
@@ -423,9 +392,11 @@ def stage_score_any(c, isrx):
                         kbs.append(kv4)
                         kss.append(ks4)
                     else:
-                        kb8, ks8 = fp8_key(c, flat, l)
-                        kbs.append(kb8)
-                        kss.append(ks8)
+                        kbase = c["iplane"] + (flat // 8) * 1056
+                        tt = flat % 8
+                        kp = [hx.gload(kbase + i64(((l // 16) + 2 * cc) * 128) + tt * 16, I32, 4) for cc in range(4)]
+                        kbs.append(fx.Vector.from_elements([kp[cc][e] for cc in range(4) for e in range(4)], I32))
+                        kss.append(hx.gload(kbase + 1024 + tt * 4, F32))
                     cols.append(col)
                 qvs = []
                 hwvs = []
@@ -467,7 +438,10 @@ def _grouped_key(c, flat, l):
     """(plain python: outside the AST rewriter) key row flat's B operand and scale for the grouped scorer."""
     if c["ifp4"]:
         return fp4_key(c, flat, l)
-    return fp8_key(c, flat, l)
+    kbase = c["iplane"] + (flat // 8) * 1056
+    tt = flat % 8
+    kp = [hx.gload(kbase + i64(((l // 16) + 2 * cc) * 128) + tt * 16, I32, 4) for cc in range(4)]
+    return fx.Vector.from_elements([kp[cc][e] for cc in range(4) for e in range(4)], I32), hx.gload(kbase + 1024 + tt * 4, F32)
 
 
 # the grouped scorer's code -> L2 just before it waits for its query (device.code_prefetch_near, bounded by the launch's
@@ -493,7 +467,7 @@ def iq_wait(iqcnt, hcnt, t, iqonly, niq):
 
 
 
-CROW0, NCROW = min(192, 256 - T), T     # (= compressor.CROW0) (B) the compressor rows' CTAs (compressor.CROW0 .. + T): no score tasks when `early`
+CROW0, NCROW = 192, T     # (B) the compressor rows' CTAs (compressor.CROW0 .. + T): no score tasks when `early`
 
 
 @ASTRewriter.transform
@@ -509,12 +483,12 @@ def stage_score_grouped(c):
     bdt = hx.gload(c["ibound"] + i64(tc) * 4, I32)
     if t < TR:
         hx.lstore(osr + t * 4, fx.max(bdt, I32(0)))
-        hx.lstore(osr + (TK.RW + t) * 4, bdt)
+        hx.lstore(osr + (64 + t) * 4, bdt)
     q = fx.max(hx.gload(c["ibat"], I32), I32(0))   # (every row is this request's)
     hx.bar()
     ln = hx.fresh(t) % 32
     cmax = TK.wave_max((ln < TR).select(hx.lload(osr + fx.min(ln, I32(TR - 1)) * 4, I32), I32(0)))
-    bmax = TK.wave_max((ln < TR).select(hx.lload(osr + (TK.RW + fx.min(ln, I32(TR - 1))) * 4, I32), I32(0)))
+    bmax = TK.wave_max((ln < TR).select(hx.lload(osr + (64 + fx.min(ln, I32(TR - 1))) * 4, I32), I32(0)))
     nt = IP.score_tasks(cmax, I32(CHUNK))
     # (B) `early`: the tasks over the CTAs outside the compressor rows' (still writing this step's keys). The live plan
     # rows are the first ones (prep.fill_step_plans: in order, one a target row at most), so only CTAs CROW0 .. + TR
@@ -557,7 +531,7 @@ def stage_score_grouped(c):
     # (the compressor rows' flag words and tag, per lane in VGPRs, for the poll inside the task loop)
     cad = [c["crflag"] + i64(hx.opaque_v(fx.min(l + 32 * k_, I32(NCROW - 1)))) * 8 for k_ in range((NCROW + 31) // 32)]
     crtv = hx.opaque_v(c["crtag"])
-    bdv = [hx.opaque_v(hx.lload(osr + (TK.RW + r) * 4, I32)) for r in range(TR)]
+    bdv = [hx.opaque_v(hx.lload(osr + (64 + r) * 4, I32)) for r in range(TR)]
 
     qlane = hx.opaque_v(O_Q + (l % 16) * 64 + (l // 16) * 16)
     iprv = hx.opaque_v(iprod.select(I32(1), I32(0)))   # (layer 20 flag per lane: not a spilled SGPR reloaded per row)
@@ -614,15 +588,12 @@ def stage_score_grouped(c):
             # ds_load_b128 a task; CT16 grouped-scorer fixture, the step's early path: a task 1.9 -> ~1.3 us)
             bad = I32(1)
             rn = I32(0)
-            st_ = I32(0)   # (cN stopcold)
-            while (bad != I32(0)) & (rn < I32(hx.poll_bound())) & (st_ == I32(0)):   # (bounded by a poll count: no clock read in the loop)
+            while (bad != I32(0)) & (rn < I32(1 << 26)):   # (bounded by a poll count: no clock read in the loop)
                 rn = rn + 1
-                st_ = hx.stop_cold(st_, rn, hx.SITE_IQ_GRP)
                 bad = I32(0)
                 for a_ in cad:
                     bad = bad | (hx.peek(a_)[1] != crtv).select(I32(1), I32(0))
                 bad = TK.wave_max(bad)
-            hx.poll_fail_w((bad != I32(0)) & (st_ == I32(0)), hx.SITE_IQ_GRP)
         if fx.const_expr(pf):
             # the next task's page row (block table: this step's tables, not this layer's outputs) loaded before this
             # task's key tile, so the next round's chain is the key load alone, not block table -> key (2 VGPRs carried;
@@ -639,116 +610,4 @@ def stage_score_grouped(c):
                 hx.bar()
                 if t == 0:
                     hx.atomic_add(c["segcnt"] + i64(task * CHUNK // IP.SEG) * 4, 1)
-    hx.bar()
-
-
-def _mr_page_row(c, task, q, bmax, w, l):
-    """(plain python) stage_score_grouped_mr: a task's key tile's plane row (the request's block table)."""
-    col = task * CHUNK + w * 16 + l % 16
-    krow = IP.key_row(col, bmax)
-    page = hx.gload(c["btab"] + (i64(q) * i64(c["bstride"]) + i64(krow // c["irpp"])) * 4, I32)
-    return i64(page) * i64(c["irpp"]) + i64(krow % c["irpp"])
-
-
-@ASTRewriter.transform
-def stage_score_grouped_mr(c):
-    """(idx-dedup grpmr) stage_score_grouped for TR = NQ x ROWS_PER_REQ rows (NQ requests; rows q R .. q R + R - 1 are
-    request q's, one batch slot): a task = (request, one 128-column chunk of its longest row), its key tile read once and
-    scored for the request's R rows (each masked to its own context) -- not once a row (stage_score_any). The tasks in
-    request order, a contiguous run of them a CTA (balanced: NT // CTAS or + 1); a CTA's run covers one request or a few:
-    a runtime loop over them, each staging its rows' queries / head weights in LDS slots 0..R-1. Same scores, same stores
-    (ilog; layer 20's ibmax) as stage_score_any; c["prewait"] (the query's wait) on every CTA. No `early` path (wide steps)."""
-    t, b, w, l, sm = c["t"], c["b"], c["w"], c["l"], c["sm"]
-    TR = c["TR"]
-    R = D.ROWS_PER_REQ
-    NQ = TR // R
-    assert NQ * R == TR and NQ <= 32 and R <= 8, TR
-    osr = sm + O_SRB
-    tc = fx.min(t, I32(TR - 1))
-    bdt = hx.gload(c["ibound"] + i64(tc) * 4, I32)
-    if t < TR:
-        hx.lstore(osr + t * 4, fx.max(bdt, I32(0)))
-        hx.lstore(osr + (TK.RW + t) * 4, bdt)
-    if fx.const_expr("prewait" in c):
-        c["prewait"]()
-    hx.bar()
-    ln = hx.fresh(t) % 32
-    # lane q < NQ: request q's longest context / bound over its R rows, its task count; the inclusive task prefix
-    qn = fx.min(ln, I32(NQ - 1))
-    cmq = I32(0)
-    bmq = I32(0)
-    for k_ in range_constexpr(R):
-        cmq = fx.max(cmq, hx.lload(osr + (qn * R + k_) * 4, I32))
-        bmq = fx.max(bmq, hx.lload(osr + (TK.RW + qn * R + k_) * 4, I32))
-    ntq = (ln < NQ).select(IP.score_tasks(cmq, I32(CHUNK)), I32(0))
-    inc = TK.wave_incl_scan(ntq, ln)
-    NT = hx.lane_gather(inc, I32(31))
-    lo = (b * NT) // CTAS
-    hi = ((b + 1) * NT) // CTAS
-    iprod = c["iprod"]
-    qlane = hx.opaque_v(O_Q + (l % 16) * 64 + (l // 16) * 16)
-    iprv = hx.opaque_v(iprod.select(I32(1), I32(0)))
-    ilwv = hx.opaque_v(c["ilw"])
-    ilw8v = hx.opaque_v(c["ilw"] // 8)
-    if lo < hi:
-        q_lo = TK._popc(TK._ballot(inc <= lo))
-        q_hi = TK._popc(TK._ballot(inc <= hi - 1))
-        for qi in range(q_lo, q_hi + 1):   # (CTA-uniform bounds: the barriers below are uniform)
-            e_q = hx.lane_gather(inc, qi)
-            s_q = e_q - hx.lane_gather(ntq, qi)
-            a = fx.max(lo, s_q)
-            z = fx.min(hi, e_q)
-            if a < z:
-                hx.bar()   # (the previous request's tasks done with the LDS slots)
-                stage_q_slots(c, sm, t, [qi * R + k_ for k_ in range(R)])
-                hx.bar()
-                q = fx.max(hx.gload(c["ibat"] + i64(qi * R) * 4, I32), I32(0))
-                bmax = hx.lane_gather(bmq, qi)
-                cxv = [hx.opaque_v(hx.lload(osr + (qi * R + r) * 4, I32)) for r in range(R)]
-                bdv = [hx.opaque_v(hx.lload(osr + (TK.RW + qi * R + r) * 4, I32)) for r in range(R)]
-                rb0 = qi * R
-                fnext = _mr_page_row(c, a - s_q, q, bmax, w, l)
-                for i in range(a, z):
-                    task = i - s_q
-                    flat = fnext
-                    fnext = _mr_page_row(c, fx.min(task + 1, z - 1 - s_q), q, bmax, w, l)   # (the next task's page row before this key tile)
-                    kb, ks = _grouped_key(c, flat, l)
-                    col = task * CHUNK + w * 16 + l % 16
-                    zr = ((task >> 30) & 1) * 32   # (a loop-variant 0: the query reloaded a task, not held in VGPRs)
-                    qb = (zr + qlane) + sm
-                    rlo = col + rb0 * ilwv
-                    rbo = col // 8 + rb0 * ilw8v
-                    qn_ = fp4_ldq(0, qb, sm, l) if c["ifp4"] else None
-                    for r in range_constexpr(R):
-                        if fx.const_expr(r > 0):
-                            rlo = rlo + ilwv
-                            rbo = rbo + ilw8v
-                        cx = cxv[r]
-                        bd = bdv[r]
-                        if fx.const_expr(c["ifp4"]):
-                            sc, qn_ = fp4_score_pipe(sm, r, l, kb, ks, qn_, (lambda rr=r + 1: fp4_ldq(rr, qb, sm, l)) if r + 1 < R else None)
-                        else:
-                            tot = F32(0.0)
-                            for mi in range_constexpr(2):
-                                qrow = sm + O_Q + r * (HEADS * DIM) + (mi * 16 + l % 16) * DIM
-                                qp = [hx.lload(qrow + (l // 16) * 16 + cc * 32, I32, 4) for cc in range(4)]
-                                qv = fx.Vector.from_elements([qp[cc][e] for cc in range(4) for e in range(4)], I32)
-                                hw = hx.lload(sm + O_W + r * (HEADS * 4) + (mi * 16 + (l // 16) * 8) * 4, F32, 8)
-                                acc = hx.wmma_mx(qv, ONE4, kb, ONE4, fx.Vector.filled(8, 0.0, F32))
-                                for i_ in range_constexpr(8):
-                                    tot = tot + fx.max(acc[i_] * ks, F32(0.0)) * hw[i_]
-                            sc = tot + tot.shuffle_xor(16, 32)
-                        v = (col < cx).select(sc, F32(float("-inf")))
-                        if (cx > I32(TOPK)) & (l < 16) & (col < ((cx + (CHUNK - 1)) // CHUNK) * CHUNK):
-                            c["stx"](c["ilog"] + i64(rlo) * 4, v)
-                        if iprv != I32(0):
-                            m = (v != v).select(F32(float("-inf")), v)
-                            for o_ in range_constexpr(3):
-                                m = fx.max(m, m.shuffle_xor(1 << o_, 32))
-                            m = fx.min(m, F32(FLT_MAX))
-                            bk = col // 8
-                            nblk = (bd + 7) // 8
-                            m = (bk == nblk - 1).select(F32(float("inf")), m)
-                            if (cx > I32(TOPK)) & (l < 16) & (l % 8 == 0) & (bk < nblk):
-                                c["stx"](c["ibmax"] + i64(rbo) * 4, m)
     hx.bar()

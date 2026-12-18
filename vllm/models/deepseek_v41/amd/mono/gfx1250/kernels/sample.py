@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-# Ported from ROCm/ATOM e136fee24 (pull request 4540): atom/models/deepseek_v41/mono/gfx1250/kernels/sample.py
+# Ported from ROCm/ATOM c7217c23f (pull request 4542): atom/models/deepseek_v41/mono/gfx1250/kernels/sample.py
 # ruff: noqa
 # fmt: off
 """Top-p sampling with the recipe's T > 0 verification (ATOM dspark_prob_sample: PROB_DRAFT + BLOCK_VERIFY) fused in.
@@ -40,7 +40,7 @@ from flydsl.compiler.ast_rewriter import ASTRewriter
 from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import device as hx
 from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import dims as D
 from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import sample_common as S4
-from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels.sample_common import (geom as SGEOM, ROWS, CPR, NB, R, F32, I32, LN2, c32, i64, expf, log2f, lshr, I64MIN, hash32, skey,
+from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels.sample_common import (ROWS, CPR, NB, R, F32, I32, LN2, c32, i64, expf, log2f, lshr, I64MIN, hash32, skey,
                           latomic_max64, handoff, suffix_scan, crossing, UNITS, HB, roff, zload, poll_unit, xchg_hist)
 
 NREQ, ND = D.MAX_REQ, D.DSPARK_W
@@ -53,11 +53,9 @@ U_IDX = 0x40000000
 SIM_MAGIC = 0x53494D41
 NEG = -3e38
 PRB = 2048                   # LDS: P1's row records (CPR x (m, s), then CPR x (mq, sq, dx, -)), past P0's q statistics
-from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels.rows import SERVE_MAX_ROWS
-OUT_SLOT_ROW = 47 if SERVE_MAX_ROWS < 48 else SERVE_MAX_ROWS   # (outsl) the sparam row whose word 7 holds the step's output slot (0 / 1): past every served row (c8+: row 48)
-SP_ROWS = max(D.T_MAX, OUT_SLOT_ROW + 1)   # rows of sparam (host pair and device buffer)
-OUT_SLOT_BYTES = NREQ * (ND + 1) * 4     # outtok [8][6] i32 a slot (2 slots), then verdict [3][8] i32 a slot (2 slots)
-VER_SLOT_BYTES = 3 * NREQ * 4
+OUT_SLOT_ROW = 47            # (outsl) the sparam row whose word 7 holds the step's output slot (0 / 1): past every served row
+OUT_SLOT_BYTES = 8 * (ND + 1) * 4     # outtok [8][6] i32 a slot (2 slots), then verdict [3][8] i32 a slot (2 slots)
+VER_SLOT_BYTES = 3 * 8 * 4
 RACE_OFF = 6144              # LDS: (keepall) the race's CTA winner (8 B) + 32 z(x_k) slots, before ZOFF
 DPOFF = 24576                # (dpre) LDS: D's pre-verdict values a request, [DPW][NREQ] words (CTA 0, threads < NREQ)
 ZOFF = S4.HB_END                  # LDS: this CTA's z = l / T chunk [PT][256] f32, then the q row's d * invTd chunk (read once in P0)
@@ -96,16 +94,16 @@ def _ctxmid(ctxp, i):   # (plain python: outside the AST rewriter)
 
 
 @ASTRewriter.transform
-def xchg6(recv, rank, p, row, c, t, sm, ws, tag, mid=None, rows=ROWS):
+def xchg6(recv, rank, p, row, c, t, sm, ws, tag, mid=None):
     """3 n i32 words of this rank's row record (n tagged units of slot p; 6 words: 2) -> LDS HB + src * 12 n for src
     0..3 (_lw's stride)."""
     nu = len(ws) // 3
     if (c == 0) & (t == 0):
         for u_ in range_constexpr(nu):
-            v = hx.unit3(ws[3 * u_], ws[3 * u_ + 1], ws[3 * u_ + 2], tag)   # (cN R1) mixed tag word
+            v = fx.Vector.from_elements([ws[3 * u_], ws[3 * u_ + 1], ws[3 * u_ + 2], I32(tag)], I32)
             for o in range_constexpr(D.TP):
                 if fx.const_expr(o != rank):
-                    hx.xstore16(recv[o] + roff(p, rank, row, u_, rows), v)
+                    hx.gstore(recv[o] + roff(p, rank, row, u_), v, nt=True)
     if t == rank:
         for q in range_constexpr(3 * nu):
             hx.lstore(sm + HB + t * (12 * nu) + q * 4, ws[q])
@@ -114,7 +112,7 @@ def xchg6(recv, rank, p, row, c, t, sm, ws, tag, mid=None, rows=ROWS):
     if (t < D.TP * nu) & ((t % D.TP) != rank):
         src = t % D.TP
         u = t // D.TP
-        got = poll_unit(recv[rank] + roff(p, src, row, u, rows), tag)
+        got = poll_unit(recv[rank] + roff(p, src, row, u), tag)
         for q in range_constexpr(3):
             hx.lstore(sm + HB + src * (12 * nu) + (u * 3 + q) * 4, got[q])
     hx.bar_lds()   # (nsw3) LDS only: the pushes need no local drain
@@ -130,20 +128,20 @@ def _lw(sm, src, q, kind=F32, nw=6):
 assert CPR == 32
 
 
-def _bf_sum(x, n=32):
-    for o in (16, 8, 4, 2, 1)[(5 - (n.bit_length() - 1)):]:
+def _bf_sum(x):
+    for o in (16, 8, 4, 2, 1):
         x = x + x.shuffle_xor(o, 32)
     return x
 
 
-def _bf_max(x, n=32):
-    for o in (16, 8, 4, 2, 1)[(5 - (n.bit_length() - 1)):]:
+def _bf_max(x):
+    for o in (16, 8, 4, 2, 1):
         x = fx.max(x, x.shuffle_xor(o, 32))
     return x
 
 
-def _bf_max64(x, n=32):
-    for o in (16, 8, 4, 2, 1)[(5 - (n.bit_length() - 1)):]:
+def _bf_max64(x):
+    for o in (16, 8, 4, 2, 1):
         lo = I32(x & fx.Int64(0xFFFFFFFF)).shuffle_xor(o, 32)
         hi = I32(x >> 32).shuffle_xor(o, 32)
         x = fx.max(x, (fx.Int64(hi) << 32) | (fx.Int64(lo) & fx.Int64(0xFFFFFFFF)))
@@ -162,13 +160,12 @@ def _dg(k, rr):   # (dpre3, plain python) byte offset of word k of request rr in
 
 
 @ASTRewriter.transform
-def dpre_global(cnt, t, sp, dids, qids, prow, ids, buf, wait=True, TR=6):
+def dpre_global(cnt, t, sp, dids, qids, prow, ids, buf, wait=True):
     """(dpre3) D's part that needs only P4's outputs (ids, prow p / q, written before P4's handoff) and the launch's inputs,
     on one CTA outside the sampling (tail.target: a draft-context CTA after its ctx_split) once P4's handoff count is
     full: the same values D computed (the same ops: bit-identical) -> the global buffer ``buf`` ([DPW][NREQ] words; rec2,
     unused since p2a0), released with a count at cnt + 28 that D (CTA 0, after the last handoff) waits on. wait False:
     the caller already passed P4's handoff (the standalone sample kernel: CTA 0 itself, before D)."""
-    ROWS, CPR = SGEOM(TR)
     if fx.const_expr(wait):
         if t == 0:
             hx.wait_count(cnt + i64(16), I32(ROWS * CPR), 2)
@@ -232,7 +229,7 @@ def dpre_global(cnt, t, sp, dids, qids, prow, ids, buf, wait=True, TR=6):
 
 
 @ASTRewriter.transform
-def _xchg_hist_x1s(recv, rank, p, row, c, t, sm, tag, rows=ROWS):
+def _xchg_hist_x1s(recv, rank, p, row, c, t, sm, tag):
     """(x1s) xchg_hist with the row's pushes from its first CTA alone (all 86 units, t < 86; was 1/CPR of them on each of
     the row's CTAs: every sending wave waits its remote stores' address translation, s_wait_xcnt, 192 CTAs at once); the
     receive / sum unchanged on every CTA (the same units, values and order: bit-identical)."""
@@ -242,17 +239,17 @@ def _xchg_hist_x1s(recv, rank, p, row, c, t, sm, tag, rows=ROWS):
             bi = fx.min(t * 3 + k, I32(NB - 1))
             vv = hx.lload(sm + bi * 4, F32)
             vs.append((t * 3 + k < NB).select(vv, F32(0.0)).bitcast(I32))
-        v = hx.unit3(vs[0], vs[1], vs[2], tag)   # (cN R1) mixed tag word
+        v = fx.Vector.from_elements([vs[0], vs[1], vs[2], I32(tag)], I32)
         for o in range_constexpr(D.TP):
             if fx.const_expr(o != rank):
-                hx.xstore16(recv[o] + roff(p, rank, row, t, rows), v)
+                hx.gstore(recv[o] + roff(p, rank, row, t), v, nt=True)
     hx.lstore(sm + HB + (rank * NB + t) * 4, hx.lload(sm + t * 4, F32))
     for it in range_constexpr(S4.HIST_PASSES):
         idx = t + it * 256
         src = idx // 86
         u = idx % 86
         if (idx < D.TP * 86) & (src != rank):
-            got = poll_unit(recv[rank] + roff(p, src, row, u, rows), tag)
+            got = poll_unit(recv[rank] + roff(p, src, row, u), tag)
             for k in range_constexpr(3):
                 if u * 3 + k < NB:
                     hx.lstore(sm + HB + (src * NB + u * 3 + k) * 4, got[k])
@@ -265,50 +262,9 @@ def _xchg_hist_x1s(recv, rank, p, row, c, t, sm, tag, rows=ROWS):
     hx.bar()
 
 
-NUW_OFF = 6136               # (s1) LDS: the entry's branch word (inside HB, before RACE_OFF; free until P0's records)
-
-
-def _rfl(x):   # (plain python) a CTA-uniform i32 in a VGPR -> SGPR (readfirstlane), so its branches stay scalar
-    return fx.Int32(hx._rd.readfirstlane(hx.i32(), hx._v(fx.Int32(x))))
-
-
-def _zl_nv(CH, V):   # (plain python, s1) the widest vector (4 / 2 / 1 f32) that keeps every chunk's loads aligned
-    for nv in (4, 2, 1):
-        if CH % nv == 0 and V % nv == 0:
-            return nv
-
-
-def _zload_v(base, c0, CH, V, t, v, invT, NV):
-    """(s1) Elements e = v 256 NV + t NV + i (i < NV) of the chunk at c0: l * invT, -1e30 past the chunk / the vocab (as
-    zload, element by element). c0, CH, V multiples of NV: a vector is all past V or all inside it (the clamp keeps the
-    address in the row)."""
-    e0 = t * NV + v * (256 * NV)
-    js = c0 + e0
-    if (v + 1) * 256 * NV <= CH:
-        # (s1 r4) a vector wholly inside the chunk (every lane's e0 + NV - 1 < CH; c0 + CH <= V as V % CPR == 0, asserted by
-        # the caller): no select, no clamp -- the PT per-column v_cmp masks held across the loads were the target's SGPR peak at
-        # TR66..96 (sgpr-budget 12-07: 37-43 SGPRs at sample_common.py:158); only the chunk's last, partial vector keeps them
-        raw = hx.gload(base + i64(js) * 4, F32, NV)
-        if fx.const_expr(NV == 1):
-            return raw * invT
-        return fx.Vector.from_elements([raw[i] * invT for i in range(NV)], F32)
-    jc = fx.min(js, I32(V - NV))
-    raw = hx.gload(base + i64(jc) * 4, F32, NV)
-    if fx.const_expr(NV == 1):
-        return ((e0 < CH) & (js < V)).select(raw * invT, F32(-1e30))
-    return fx.Vector.from_elements([((e0 + i < CH) & (js + i < V)).select(raw[i] * invT, F32(-1e30)) for i in range(NV)], F32)
-
-
 @ASTRewriter.transform
 def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank, tag0, sp, qlog, dids, prow, outtok,
-                  verdict, anc, qids=None, ctxp=None, com=None, outsl=None, outh=None, dpg=None, TR=6, vload=False, nucl_only=False, dpre_in=False):
-    ROWS, CPR = SGEOM(TR)   # (c2) the rows of the step and the CTAs a row (TR = 6: 6 x 32, as c1)
-    GL = 8 if (((V + CPR - 1) // CPR) + 255) // 256 >= 8 else 4   # (s2) nucl_only: P3 / P5 columns a loop step (PT 4 at CPR 32)
-    bf_sum = lambda x: _bf_sum(x, CPR)
-    bf_max = lambda x: _bf_max(x, CPR)
-    bf_max64 = lambda x: _bf_max64(x, CPR)
-    xchg6_ = lambda *a, **k: xchg6(*a, rows=ROWS, **k)
-    xhist_ = lambda *a, **k: _xchg_hist_x1s(*a, rows=ROWS, **k)
+                  verdict, anc, qids=None, ctxp=None, com=None, outsl=None, outh=None, dpg=None):
     t = hx.opaque_v(t)
     b = hx.opaque_s(b)
     row = b // CPR
@@ -347,31 +303,13 @@ def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank,
     # on every rank, a uniform branch (as anyprob). Then th = -inf: P1 / P2 (the top-p threshold) are skipped and P3's
     # draw needs nothing of this pass's exchange: P0 also draws it (the same Gumbel keys, below), X0 carries it, and P3,
     # its handoff and its exchange X3 are skipped.
-    if fx.const_expr(not vload):   # (the per-row form: widths not in smpv_w, the width plan)
-        nucl = I32(0)
-        for r_ in range_constexpr(ROWS):
-            sr_ = sp + i64(r_) * (SPW * 4)
-            bon_ = sp + i64((r_ // (ND + 1)) * (ND + 1) + ND) * (SPW * 4)
-            sim_ = (hx.gload(bon_ + i64(20), I32) == I32(SIM_MAGIC)) & (I32(r_ % (ND + 1)) < I32(ND))
-            keep_ = (hx.gload(sr_ + i64(12), I32) != I32(0)) | sim_ | (hx.gload(sr_ + i64(4), F32) >= F32(1.0))
-            nucl = nucl + keep_.select(I32(0), I32(1))
-    else:
-        # (sample-tail s1) the step's uniform branch word nucl (some row cuts a nucleus) in ONE load round trip: thread r < ROWS
-        # reads row r's sparam words and an LDS max folds them (only its zero-ness is used, as the serial per-row sum's was:
-        # ~0.12 us a row on CT loopback sts1, 11 us at TR96). The same value: the branches are taken exactly as before
-        # (bit-identical). (anyprob stays the serial NREQ scalar loads at its use: kept live from here it pushed TR42's
-        # target SGPR allocation over its step, build-gate 12-07: sgpr_spill 139 -> 340 on every rank)
-        if t == 0:
-            hx.lstore(sm + NUW_OFF, I32(0))
-        hx.bar()
-        if t < ROWS:
-            sr_ = sp + i64(t) * (SPW * 4)
-            bon_ = sp + i64((t // (ND + 1)) * (ND + 1) + ND) * (SPW * 4)
-            sim_ = (hx.gload(bon_ + i64(20), I32) == I32(SIM_MAGIC)) & ((t % (ND + 1)) < I32(ND))
-            keep_ = (hx.gload(sr_ + i64(12), I32) != I32(0)) | sim_ | (hx.gload(sr_ + i64(4), F32) >= F32(1.0))
-            hx.latomic_max_u32(sm + NUW_OFF, keep_.select(I32(0), I32(1)))
-        hx.bar()
-        nucl = _rfl(hx.lload(sm + NUW_OFF, I32))
+    nucl = I32(0)
+    for r_ in range_constexpr(ROWS):
+        sr_ = sp + i64(r_) * (SPW * 4)
+        bon_ = sp + i64((r_ // (ND + 1)) * (ND + 1) + ND) * (SPW * 4)
+        sim_ = (hx.gload(bon_ + i64(20), I32) == I32(SIM_MAGIC)) & (I32(r_ % (ND + 1)) < I32(ND))
+        keep_ = (hx.gload(sr_ + i64(12), I32) != I32(0)) | sim_ | (hx.gload(sr_ + i64(4), F32) >= F32(1.0))
+        nucl = nucl + keep_.select(I32(0), I32(1))
     keepall = nucl == I32(0)
     if keepall:   # (the race's per-CTA maxima, before any thread's atomics: the barrier)
         if t == 0:
@@ -389,27 +327,11 @@ def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank,
     # its own elements: no barrier); every later pass reads LDS (passes over global memory were latency chains)
     QOFF = ZOFF + PT * 1024
     GOFF = ZOFF + GOFF_PT * PT * 1024
-    if fx.const_expr(not vload):   # (the per-column form: widths not in smpv_w)
+    for kk in range_constexpr(PT):
+        hx.lstore(sm + ZOFF + (kk * 256 + t) * 4, zload(base, c0, CH, V, t, kk, invT))
+    if useq:
         for kk in range_constexpr(PT):
-            hx.lstore(sm + ZOFF + (kk * 256 + t) * 4, zload(base, c0, CH, V, t, kk, invT))
-        if useq:
-            for kk in range_constexpr(PT):
-                hx.lstore(sm + QOFF + (kk * 256 + t) * 4, zload(qbase, c0, CH, V, t, kk, invTd))
-    else:
-        # (sample-tail s1) the chunk read as NV-element vectors (b128 where the chunk is 16 B aligned), every load of the
-        # chunk issued before the first LDS store (was one 4 B load + store a column, waited one by one: sts1 TR96 32 us for
-        # 64 a thread); LDS gets the same values at the same places (element e of the chunk at ZOFF + 4 e: bit-identical),
-        # but thread t now writes other threads' scan columns -> one LDS barrier before the scan
-        NV = _zl_nv(CH, V)
-        assert V % CPR == 0, ("s1: a chunk must end inside the vocab (c0 + CH <= V)", V, CPR)
-        zv = [_zload_v(base, c0, CH, V, t, v_, invT, NV) for v_ in range(PT // NV)]
-        for v_ in range_constexpr(PT // NV):
-            hx.lstore(sm + ZOFF + (v_ * 256 * NV + t * NV) * 4, zv[v_])
-        if useq:
-            qv = [_zload_v(qbase, c0, CH, V, t, v_, invTd, NV) for v_ in range(PT // NV)]
-            for v_ in range_constexpr(PT // NV):
-                hx.lstore(sm + QOFF + (v_ * 256 * NV + t * NV) * 4, qv[v_])
-        hx.bar_lds()
+            hx.lstore(sm + QOFF + (kk * 256 + t) * 4, zload(qbase, c0, CH, V, t, kk, invTd))
     for kk in range(PT):
         z = hx.lload(sm + ZOFF + (kk * 256 + t) * 4, F32)
         mn = fx.max(m, z)
@@ -480,11 +402,10 @@ def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank,
     hx.bar()
     if t == 0:
         hx.atomic_add(cnt, 1)
-    if fx.const_expr(not nucl_only):   # (sample-tail s2: with nucl_only P3 draws a nucleus column's key itself)
-        for kk in range_constexpr(PT):
-            jg = c0 + t + kk * 256
-            ug = (F32(lshr(hash32(row, jg + rank * V, seed), 9)) + F32(0.5)) * F32(1.0 / 8388608.0)
-            hx.lstore(sm + GOFF + (kk * 256 + t) * 4, F32(-LN2) * log2f(F32(-LN2) * log2f(ug)))
+    for kk in range_constexpr(PT):
+        jg = c0 + t + kk * 256
+        ug = (F32(lshr(hash32(row, jg + rank * V, seed), 9)) + F32(0.5)) * F32(1.0 / 8388608.0)
+        hx.lstore(sm + GOFF + (kk * 256 + t) * 4, F32(-LN2) * log2f(F32(-LN2) * log2f(ug)))
     if t == 0:
         hx.wait_count(cnt, NCT, 2)
     hx.bar()
@@ -496,20 +417,20 @@ def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank,
         hx.lstore(sm + PRB + t * 8, hx.gload(rec0 + i64(row * CPR + t) * 8, F32, 2))
         hx.lstore(sm + PRB + CPR * 8 + t * 16, hx.gload(qb + i64(t * 16), F32, 4))
     hx.bar()
-    lq = t % min(CPR, 32)
+    lq = t % 32
     mq_ = hx.lload(sm + PRB + lq * 8, F32)
-    mr = bf_max(mq_)
-    sr = bf_sum(hx.lload(sm + PRB + lq * 8 + 4, F32) * expf(mq_ - mr))
+    mr = _bf_max(mq_)
+    sr = _bf_sum(hx.lload(sm + PRB + lq * 8 + 4, F32) * expf(mq_ - mr))
     qm_ = hx.lload(sm + PRB + CPR * 8 + lq * 16, F32)
-    mqr = bf_max(qm_)
-    dxr = bf_max(hx.lload(sm + PRB + CPR * 8 + lq * 16 + 8, F32))
-    sqr = bf_sum(hx.lload(sm + PRB + CPR * 8 + lq * 16 + 4, F32) * expf(qm_ - mqr))
+    mqr = _bf_max(qm_)
+    dxr = _bf_max(hx.lload(sm + PRB + CPR * 8 + lq * 16 + 8, F32))
+    sqr = _bf_sum(hx.lload(sm + PRB + CPR * 8 + lq * 16 + 4, F32) * expf(qm_ - mqr))
     wb0 = I64MIN()
     zxr0 = F32(NEG)
     if keepall:   # the rank-row race winner and z(x_k) (P4's fold of the CTA records)
-        wb0 = bf_max64(hx.gload(rec3 + i64(row * CPR + lq) * 8, fx.Int64))
-        zxr0 = bf_max(hx.gload(rec3 + i64(ROWS * CPR * 12) + i64(row * CPR + lq) * 8 + i64(4), F32))
-    xchg6_(recv, rank, 0, row, c, t, sm, [mr.bitcast(I32), sr.bitcast(I32), mqr.bitcast(I32), sqr.bitcast(I32),
+        wb0 = _bf_max64(hx.gload(rec3 + i64(row * CPR + lq) * 8, fx.Int64))
+        zxr0 = _bf_max(hx.gload(rec3 + i64(ROWS * CPR * 12) + i64(row * CPR + lq) * 8 + i64(4), F32))
+    xchg6(recv, rank, 0, row, c, t, sm, [mr.bitcast(I32), sr.bitcast(I32), mqr.bitcast(I32), sqr.bitcast(I32),
                                           dxr.bitcast(I32), zxr0.bitcast(I32), I32(wb0 & fx.Int64(0xFFFFFFFF)),
                                           I32(wb0 >> 32), I32(0)], tag0, mid=_ctxmid(ctxp, 0))
     M = F32(-1e30)
@@ -560,7 +481,7 @@ def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank,
             hs = hs + hx.gload(rec1 + (i64(row * CPR + q) * NB + i64(t)) * 4, F32)
         hx.lstore(sm + t * 4, hs)
         hx.bar()
-        xhist_(recv, rank, 1, row, c, t, sm, tag0 + 1)
+        _xchg_hist_x1s(recv, rank, 1, row, c, t, sm, tag0 + 1)
         suffix_scan(sm, t)
         b1, rem1 = crossing(sm, t, target)
         hx.lstore(sm + t * 4, F32(0.0))
@@ -577,33 +498,15 @@ def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank,
         best = I64MIN()
         zn = F32(0.0)
         zx = F32(NEG)
-        if fx.const_expr(not nucl_only):
-            for kk in range(PT):
-                z = hx.lload(sm + ZOFF + (kk * 256 + t) * 4, F32)
-                j = c0 + t + kk * 256
-                g = hx.lload(sm + ZOFF + GOFF_PT * PT * 1024 + (kk * 256 + t) * 4, F32)   # (p3g) P0's key: u from hash32(row, global id, seed), 23 bits
-                g = greedy.select(F32(0.0), g)
-                pk = fx.Int64(skey(z + g)) * fx.Int64(1 << 32) + (fx.Int64(c32(0xFFFFFFFF) - (j + rank * V)) & fx.Int64(0xFFFFFFFF))
-                best = (z >= th).select(fx.max(best, pk), best)
-                zn = zn + (z >= th).select(expf(z - M), F32(0.0))
-                zx = (j == xl).select(z, zx)
-        else:
-            # (sample-tail s2) a column below th changes nothing (best kept, zn + 0): its key and exp only for z >= th, behind a
-            # lane branch (a wave with no nucleus column in the step skips it); GL columns' LDS loads a step together. The same
-            # key formula as p3g's and the same ops: bit-identical
-            for kg in range(PT // GL):
-                zg = [hx.lload(sm + ZOFF + ((kg * GL + u_) * 256 + t) * 4, F32) for u_ in range(GL)]
-                for u_ in range_constexpr(GL):
-                    j = c0 + t + (kg * GL + u_) * 256
-                    z = zg[u_]
-                    zx = (j == xl).select(z, zx)
-                    if z >= th:
-                        ug = (F32(lshr(hash32(row, j + rank * V, seed), 9)) + F32(0.5)) * F32(1.0 / 8388608.0)
-                        g = F32(-LN2) * log2f(F32(-LN2) * log2f(ug))
-                        g = greedy.select(F32(0.0), g)
-                        pk = fx.Int64(skey(z + g)) * fx.Int64(1 << 32) + (fx.Int64(c32(0xFFFFFFFF) - (j + rank * V)) & fx.Int64(0xFFFFFFFF))
-                        best = fx.max(best, pk)
-                        zn = zn + expf(z - M)
+        for kk in range(PT):
+            z = hx.lload(sm + ZOFF + (kk * 256 + t) * 4, F32)
+            j = c0 + t + kk * 256
+            g = hx.lload(sm + ZOFF + GOFF_PT * PT * 1024 + (kk * 256 + t) * 4, F32)   # (p3g) P0's key: u from hash32(row, global id, seed), 23 bits
+            g = greedy.select(F32(0.0), g)
+            pk = fx.Int64(skey(z + g)) * fx.Int64(1 << 32) + (fx.Int64(c32(0xFFFFFFFF) - (j + rank * V)) & fx.Int64(0xFFFFFFFF))
+            best = (z >= th).select(fx.max(best, pk), best)
+            zn = zn + (z >= th).select(expf(z - M), F32(0.0))
+            zx = (j == xl).select(z, zx)
         latomic_max64(sm + 2048, best)
         hx.latomic_add_f32(sm + 4096 + (t % 32) * 4, zn)
         hx.latomic_max_u32(sm + 4096 + 128 + (t % 32) * 4, skey(zx) ^ I32(-2147483648))
@@ -620,10 +523,10 @@ def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank,
             hx.gstore(rec3 + i64(ROWS * CPR * 12) + i64(row * CPR + c) * 8 + i64(4), ((zxs < 0).select(zxs ^ I32(0x7FFFFFFF), zxs)).bitcast(F32))
         handoff(cnt + i64(12), t, NCT)
         # P4: rank-row winner, nucleus mass, z(x_k) -> exchange -> global (every CTA of a row, every rank)
-        wb = bf_max64(hx.gload(rec3 + i64(row * CPR + lq) * 8, fx.Int64))
-        znr = bf_sum(hx.gload(rec3 + i64(ROWS * CPR * 12) + i64(row * CPR + lq) * 8, F32))
-        zxr = bf_max(hx.gload(rec3 + i64(ROWS * CPR * 12) + i64(row * CPR + lq) * 8 + i64(4), F32))
-        xchg6_(recv, rank, 3, row, c, t, sm, [I32(wb & fx.Int64(0xFFFFFFFF)), I32(wb >> 32), znr.bitcast(I32), zxr.bitcast(I32),
+        wb = _bf_max64(hx.gload(rec3 + i64(row * CPR + lq) * 8, fx.Int64))
+        znr = _bf_sum(hx.gload(rec3 + i64(ROWS * CPR * 12) + i64(row * CPR + lq) * 8, F32))
+        zxr = _bf_max(hx.gload(rec3 + i64(ROWS * CPR * 12) + i64(row * CPR + lq) * 8 + i64(4), F32))
+        xchg6(recv, rank, 3, row, c, t, sm, [I32(wb & fx.Int64(0xFFFFFFFF)), I32(wb >> 32), znr.bitcast(I32), zxr.bitcast(I32),
                                               I32(0), I32(0)], tag0 + 3, mid=_ctxmid(ctxp, 3))
         gb = I64MIN()
         ZN = F32(0.0)
@@ -639,12 +542,6 @@ def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank,
         hx.gstore(prow + i64(row) * 32, px)
         hx.gstore(prow + i64(row) * 32 + i64(4), qx)
     handoff(cnt + i64(16), t, NCT)
-    # (sample-tail s4) dpre_in: D's pre-verdict part (dpre3) on the first request's bonus row's first CTA (k = ND: no P5 work)
-    # right after P4's handoff, instead of on the first draft-context CTA after its ctx_split (tail.target skips it there):
-    # D's wait no longer includes the draft context; the same values (the same function, after the same count)
-    if fx.const_expr(dpre_in and dpg is not None):
-        if b == ND * CPR:
-            dpre_global(cnt, t, sp, dids, qids, prow, ids, dpg, True, TR)
     # a batch without T > 0 requests (sparam identical on every rank: a uniform branch) skips P5 and its two handoffs and
     # exchange; D then needs only the ids (P4's handoff)
     anyprob = I32(0) > I32(1)
@@ -669,46 +566,24 @@ def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank,
         bp = I64MIN()
         if prob:
             sres = seed_acc ^ I32(SEED_RES)
-            if fx.const_expr(not nucl_only):
-                for kk in range(PT):
-                    y = hx.lload(sm + ZOFF + (kk * 256 + t) * 4, F32)
-                    j = c0 + t + kk * 256
-                    gid = j + rank * V
-                    p = (y >= th).select(expf(y - M) / ZN, F32(0.0))
-                    wv = (j == xl).select(F32(0.0), p)
-                    if useq:
-                        d = hx.lload(sm + ZOFF + PT * 1024 + (kk * 256 + t) * 4, F32)
-                        qv = expf(d - MQ) / ZQ
-                        wv = fx.max(Pk * p - qv, F32(0.0))
-                    valid = j < c0 + CH
-                    rm = rm + (valid & useq).select(wv, F32(0.0))
-                    g = gumbel(row, gid, sres)
-                    br = (valid & (wv > F32(0.0))).select(fx.max(br, pkey(ln(wv) + g, gid)), br)
-                    bp = (valid & (p > F32(0.0))).select(fx.max(bp, pkey(ln(p) + g, gid)), bp)
-            else:
-                # (sample-tail s2) a column below th has p = 0 and wv = max(Pk 0 - qv, 0) = 0: rm + 0, br / bp kept -- the
-                # column's work only for y >= th (a lane branch), GL columns' LDS loads a step together; bit-identical
-                for kg in range(PT // GL):
-                    yg = [hx.lload(sm + ZOFF + ((kg * GL + u_) * 256 + t) * 4, F32) for u_ in range(GL)]
-                    for u_ in range_constexpr(GL):
-                        y = yg[u_]
-                        if y >= th:
-                            j = c0 + t + (kg * GL + u_) * 256
-                            gid = j + rank * V
-                            p = expf(y - M) / ZN
-                            wv = (j == xl).select(F32(0.0), p)
-                            if useq:
-                                d = hx.lload(sm + ZOFF + PT * 1024 + ((kg * GL + u_) * 256 + t) * 4, F32)
-                                qv = expf(d - MQ) / ZQ
-                                wv = fx.max(Pk * p - qv, F32(0.0))
-                            valid = j < c0 + CH
-                            rm = rm + (valid & useq).select(wv, F32(0.0))
-                            g = gumbel(row, gid, sres)
-                            br = (valid & (wv > F32(0.0))).select(fx.max(br, pkey(ln(wv) + g, gid)), br)
-                            bp = (valid & (p > F32(0.0))).select(fx.max(bp, pkey(ln(p) + g, gid)), bp)
+            for kk in range(PT):
+                y = hx.lload(sm + ZOFF + (kk * 256 + t) * 4, F32)
+                j = c0 + t + kk * 256
+                gid = j + rank * V
+                p = (y >= th).select(expf(y - M) / ZN, F32(0.0))
+                wv = (j == xl).select(F32(0.0), p)
+                if useq:
+                    d = hx.lload(sm + ZOFF + PT * 1024 + (kk * 256 + t) * 4, F32)
+                    qv = expf(d - MQ) / ZQ
+                    wv = fx.max(Pk * p - qv, F32(0.0))
+                valid = j < c0 + CH
+                rm = rm + (valid & useq).select(wv, F32(0.0))
+                g = gumbel(row, gid, sres)
+                br = (valid & (wv > F32(0.0))).select(fx.max(br, pkey(ln(wv) + g, gid)), br)
+                bp = (valid & (p > F32(0.0))).select(fx.max(bp, pkey(ln(p) + g, gid)), bp)
         hx.latomic_add_f32(sm + 4096 + (t % 32) * 4, rm)
-        br = _bf_max64(br)   # (p5ar) the two maxima reduced in the wave first: one LDS atomic a wave, not a thread (max: exact). (12-08 semantic fix, the 12-05 cn_mcb0f fix brought forward)
-        bp = _bf_max64(bp)   # FULL 32-lane butterfly: br / bp are per-THREAD maxima over the wave's lanes, not CPR-strided records (bf_max64 = _bf_max64(x, CPR) folded only log2(CPR) levels: at TR >= 12 only CPR/32 of a wave's lanes reached the LDS max -- T > 0 bonus / residual sampled from a subset; TP8 c1 head e89396804 has _bf_max64(br))
+        br = _bf_max64(br)   # (p5ar) the two maxima reduced in the wave first: one LDS atomic a wave, not a thread (max: exact)
+        bp = _bf_max64(bp)
         if t % 32 == 0:
             latomic_max64(sm + 2048, br)
             latomic_max64(sm + 2056, bp)
@@ -723,10 +598,10 @@ def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank,
             hx.gstore(r5 + i64(16), hx.lload(sm + 2056, fx.Int64))
         handoff(cnt + i64(20), t, NCT)
         rq = rec1 + i64(row * CPR + lq) * 32
-        rmr = bf_sum(hx.gload(rq, F32))
-        brr = bf_max64(hx.gload(rq + i64(8), fx.Int64))
-        bpr = bf_max64(hx.gload(rq + i64(16), fx.Int64))
-        xchg6_(recv, rank, 1, row, c, t, sm, [rmr.bitcast(I32), I32(brr & fx.Int64(0xFFFFFFFF)), I32(brr >> 32),
+        rmr = _bf_sum(hx.gload(rq, F32))
+        brr = _bf_max64(hx.gload(rq + i64(8), fx.Int64))
+        bpr = _bf_max64(hx.gload(rq + i64(16), fx.Int64))
+        xchg6(recv, rank, 1, row, c, t, sm, [rmr.bitcast(I32), I32(brr & fx.Int64(0xFFFFFFFF)), I32(brr >> 32),
                                               I32(bpr & fx.Int64(0xFFFFFFFF)), I32(bpr >> 32), I32(0)], tag0 + 4)
         RM = F32(0.0)
         BR = I64MIN()
@@ -813,11 +688,12 @@ def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank,
 
 # tcom (i64 words, kernels/prep.py writes it each step): the Engram commit of the verify (ATOM's _commit_cursors) and
 # each request's first position (the next step's device round advances from it)
-COM_N, COM_CUR, COM_CAND, COM_CST, COM_CS0, COM_CS1, COM_W, COM_FIRSTP = 0, 1, 2, 3, 4, 5, 6, 7
-COM_SLOT, COM_FIRST, COM_REQ = D.COM_SLOT, D.COM_FIRST, D.COM_REQ   # (c16) laid out by MAX_REQ (8 / 16 / 24 at MAX_REQ = 8)
+COM_N, COM_CUR, COM_CAND, COM_CST, COM_CS0, COM_CS1, COM_W, COM_FIRSTP, COM_SLOT, COM_FIRST, COM_REQ = (
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 16, 24)
 # the target launch's steady-counter stamps (100 MHz): prep's entry (COM_T0), each CTA's exit from the target launch
 # (COM_EXIT + CTA): the host's poll-timeout check (``runner.launch``: no timing events on the step's stream)
-COM_T0, COM_EXIT, COM_NEXIT = D.COM_T0, D.COM_EXIT, 256
+COM_T0, COM_EXIT, COM_NEXIT = 25, 32, 256
+COM_LITE = COM_EXIT + COM_NEXIT   # (kt-lite) 256 words, a CTA's [start stamp (low 32 bits) | exit of the entry's second handoff (high 32 bits)]: the cluster-rotation classifier
 COM_WMAX = 8                 # cursor row width bound (the history + 1: 4 for 4-grams)
 
 
