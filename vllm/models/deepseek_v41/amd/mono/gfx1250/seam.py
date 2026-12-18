@@ -176,6 +176,7 @@ class StepSeam:
         self._by_layer: tuple | None = None
         self.served: Any = None  # the input batch whose target launch ran
         self.steps = self.fallbacks = 0
+        self.regular_decode = 0  # the decode batches (no prefill in them) of `fallbacks`
         self.marks: dict[str, float] = {}  # host times on the way to the next step (the runner's timeline)
         self.check_rows = self.check_same = self.check_first = 0
         self._aux: list[torch.Tensor] = []
@@ -214,6 +215,15 @@ class StepSeam:
         if why is not None:
             self.batch = None
             self.fallbacks += 1
+            if not batch.has_prefill:
+                # A decode step on the regular path costs several served steps (many more when the TP group spans
+                # hosts and its collectives cross them): counted, and logged at 1, 2, 4, 8, ... of them.
+                self.regular_decode += 1
+                if self.regular_decode & (self.regular_decode - 1) == 0:
+                    logger.info(
+                        "gfx1250 step: %d decode steps on vLLM's regular path so far (%d served); this one: %s",
+                        self.regular_decode, self.steps, why,
+                    )
             if self.runner is not None:
                 self.runner.forget_drafts()  # the regular path draws the next drafts
             return False
