@@ -124,6 +124,25 @@ def test_the_draft_stamps_are_a_draft_only_measurement_build():
     assert elf("target", draft_stamps=True) == elf("target")
 
 
+def test_the_layer_stamps_are_a_measurement_build_of_both_launches():
+    """`layer_stamps` adds every CTA's stamps of each layer's three parts:
+    both launches' code differs, within the scratch bounds, and the stamps
+    lie past the start stamps, inside the receive buffer's 2 MB of slack."""
+    for part in ("target", "draft"):
+        plain = launcher_code_objects(build(C.ROWS_PER_REQ, part)[0])[0]
+        launch, _ = step.build(
+            C.ROWS_PER_REQ, 0, part=part, sources="test", NL=C.NL, ndr=C.NDR,
+            trd=C.SPEC_TOKENS, kv_rec="fp8", layer_stamps=True,
+        )
+        launch(0, 0, 0, 0, 0, 1.0, 0, 0, 0, C.NL, 0)
+        (stamped,) = launcher_code_objects(launch)
+        assert stamped != plain and Q.scratch_bytes(stamped) <= SCRATCH_BOUND[part]
+    assert step.LSTAMP_PAD >= step.LITE_PAD + R.LITE_BYTES
+    assert step.LSTAMP_BYTES == (C.NL + C.NDR) * step.LSTAMP_PARTS * D.CTAS * 4
+    end = step.STOP_OFF + step.LSTAMP_PAD + step.LSTAMP_BYTES
+    assert end <= R.recv_bytes(step.STOP_OFF, step.STOP_OFF + step.LITE_PAD)
+
+
 def test_the_start_stamps_are_past_the_stop_area():
     assert step.LITE_PAD >= R.STOP_WORDS * 4
 

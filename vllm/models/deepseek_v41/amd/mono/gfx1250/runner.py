@@ -83,6 +83,12 @@ UG_ACT_ENV = "VLLM_DSV41_MONO_UG_ACT"
 # into what ran after the target launch (vLLM's sampler outputs and state update), the draft launch, and what ran after
 # it (the next step's inputs and the preparation launch). A measurement build: the draft launch's code differs.
 GAP_ENV = "VLLM_DSV41_MONO_GAP"
+# A file prefix: every CTA stamps its entry to each layer's three parts (`step.build(layer_stamps=True)`), and one step
+# in `LSTAMP_EVERY` is appended to `<prefix>.rank<r>.bin` (`layer_stamp_record`): where a launch's time goes, layer by
+# layer. A measurement build: both launches' code differs, so their times are this build's.
+LAYER_STAMPS_ENV = "VLLM_DSV41_MONO_LAYER_STAMPS"
+LSTAMP_EVERY = 256
+LSTAMP_MAGIC = 0x504D54534C  # "LSTMP"
 # the host's way through the idle time before a step (the timeline's columns, ms since the previous step's draft launch
 # completed): the samplers took the outputs, the proposal took the drafts, the next batch reached the worker, its
 # attention metadata was being built, the model's forward was entered, the launch was issued
@@ -139,6 +145,20 @@ def failure_report(stop: list[int], start: int, exits: np.ndarray) -> str:
         f"STOP area: {words}; CTAs without an exit stamp: "
         f"{unstamped.size} {unstamped[:16].tolist()}; last exits (CTA: ms): {last or 'none'}"
     )
+
+
+def layer_stamp_record(step: int, start: int, end: int, draft: tuple | None, stamps: np.ndarray) -> bytes:
+    """One sampled step of a `LAYER_STAMPS_ENV` build: int64 `[LSTAMP_MAGIC,
+    step, target start, target end, draft start, draft end, layers, parts,
+    CTAs]` (100 MHz ticks; the draft pair is 0 without `GAP_ENV`), then the
+    int32 stamps `[layers][parts][CTAs]` (the low 32 bits of the same clock;
+    0: not stamped). The target layers are this step's; the draft layers are
+    those of the draft launch before it (the previous step's)."""
+    stamps = np.ascontiguousarray(stamps, dtype=np.int32)
+    assert stamps.ndim == 3
+    d0, d1 = draft or (0, 0)
+    head = np.array([LSTAMP_MAGIC, step, start, end, d0, d1, *stamps.shape], dtype=np.int64)
+    return head.tobytes() + stamps.tobytes()
 
 
 def recv_bytes(stop_off: int, lite_off: int) -> int:
@@ -389,6 +409,18 @@ class StepRunner:
         self._lite = self.peer.bytes[lite_off : lite_off + LITE_BYTES].view(torch.int32)
         self._lite_host = torch.zeros(D.CTAS, dtype=torch.int32, pin_memory=True)
         self._lite_owed = False
+        # (a LAYER_STAMPS_ENV build) the CTAs' layer stamps, past the start stamps in the receive buffer's slack
+        prefix = os.environ.get(LAYER_STAMPS_ENV)
+        self._layer_stamps = bool(prefix)
+        self._lstamp_owed = False
+        self._lstamp_file = None
+        if prefix:
+            lo = M.STOP_OFF + M.LSTAMP_PAD
+            if lo + M.LSTAMP_BYTES > nbytes:
+                raise MonoUnsupported("the layer stamps do not fit the receive buffer's slack")
+            self._lstamp = self.peer.bytes[lo : lo + M.LSTAMP_BYTES].view(torch.int32)
+            self._lstamp_host = torch.zeros(M.LSTAMP_BYTES // 4, dtype=torch.int32, pin_memory=True)
+            self._lstamp_file = open(f"{prefix}.rank{self.rank}.bin", "ab")  # noqa: SIM115 - closed in close()
         self._stats = StepStats()
         # the verify's accepted drafts of the last step, in the page-locked copy of its outputs (slot 0's verdict)
         self._accepted = self.scratch["outh"][2 * SP.OUT_SLOT_BYTES : 2 * SP.OUT_SLOT_BYTES + 4].view(torch.int32)
@@ -433,7 +465,8 @@ class StepRunner:
             time.perf_counter() - t0, sum(t.numel() for t in self.scratch.values()) / 2**20,
             nbytes / 2**20, kv_rec, ug_act, "" if forced is None else f", forced acceptance {forced}",
             ("" if self._rotation is None else f", cluster rotation {self._rotation}")
-            + (", draft launch stamps (a measurement build)" if self._gap else ""), self.rank,
+            + (", draft launch stamps (a measurement build)" if self._gap else "")
+            + (", layer stamps (a measurement build)" if self._layer_stamps else ""), self.rank,
         )
 
     # ------------------------------------------------------------ builds
@@ -448,7 +481,8 @@ class StepRunner:
         M = self.K["step"]
         built = [
             M.build(ROWS_PER_REQ, self.rank, NL=NL, ndr=NDR, trd=D.DSPARK_W, part=part,
-                    sources=self._sources, kv_rec=self.kv_rec, ug_fp4=self._ug_fp4, draft_stamps=self._gap)
+                    sources=self._sources, kv_rec=self.kv_rec, ug_fp4=self._ug_fp4, draft_stamps=self._gap,
+                    layer_stamps=self._layer_stamps)
             for part in ("target", "draft")
         ]
         look, S = self.tables.lookup, self.scratch
@@ -572,6 +606,14 @@ class StepRunner:
             )
         # (a GAP_ENV build) tcom's two words past the start stamp: the start and end of the draft launch before this target
         draft = (int(stamps[1]), int(stamps[2])) if self._gap else None
+        if self._lstamp_owed:  # (a LAYER_STAMPS_ENV build) this launch was a sampled one: its layer stamps, to the file
+            self._lstamp_owed = False
+            M = self.K["step"]
+            self._lstamp_file.write(layer_stamp_record(
+                self._steps, int(stamps[0]), int(exits.max()), draft,
+                self._lstamp_host.numpy().reshape(-1, M.LSTAMP_PARTS, D.CTAS),
+            ))
+            self._lstamp_file.flush()
         if self._gap and self._t_issued:  # this launch's start on the device clock, less when the host had issued it
             self._queued.append(int(stamps[0]) * 1e-8 - self._t_issued)
         line = self._stats.add(int(stamps[0]), ms, int(self._accepted[0]) + 1, int(exits.max()), draft)
@@ -902,6 +944,9 @@ class StepRunner:
             if self._rotation == "vote" and self._vote.left > 0:  # only while the request votes
                 self._lite_host.copy_(self._lite, non_blocking=True)
                 self._lite_owed = True
+            if self._layer_stamps and self._steps % LSTAMP_EVERY == 0:  # a sampled step's layer stamps
+                self._lstamp_host.copy_(self._lstamp, non_blocking=True)
+                self._lstamp_owed = True
             self._stop_ready.record()
             self._owed = True
         wide.record_stream(cur)
@@ -965,3 +1010,5 @@ class StepRunner:
         self.peer.close()
         if self._timeline is not None:
             self._timeline.close()
+        if self._lstamp_file is not None:
+            self._lstamp_file.close()
