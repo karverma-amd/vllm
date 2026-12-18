@@ -459,6 +459,8 @@ class StepSeam:
         """The next step's drafts `[requests, 5]` when the kernel served
         `input_batch`, else None (the DSpark proposal runs)."""
         served, self.served = self.served, None
+        if self.runner is not None:  # before DSpark's proposal too: in stream order, as the step's own
+            self.runner.launch_draft()
         if served is None or served is not input_batch:
             return None
         self.marks["drafts"] = time.perf_counter()

@@ -21,9 +21,13 @@ class Runner:
     def __init__(self):
         self.forgot = 0
         self.asked = []
+        self.calls = []
 
     def forget_drafts(self, req_ids=None):
         self.forgot += 1
+
+    def launch_draft(self):
+        self.calls.append("draft")
 
     def verify_outputs(self, requests):
         out = torch.tensor([[11, 12, 13, -1, -1, -1]], dtype=torch.int32)
@@ -32,6 +36,7 @@ class Runner:
 
     def draft_ids(self, requests):
         self.asked.append(requests)
+        self.calls.append("ids")
         return torch.arange(5, dtype=torch.int64).view(1, 5)
 
 
@@ -109,6 +114,7 @@ def test_the_outputs_belong_to_the_served_batch_only():
     s = seam()
     ib, other = NS(num_reqs=1), NS(num_reqs=1)
     assert s.take(ib) is None and s.drafts(ib) is None  # nothing served yet
+    s.runner.calls.clear()
     s.served = ib
     assert s.take(other) is None
     out = s.take(ib)
@@ -117,9 +123,13 @@ def test_the_outputs_belong_to_the_served_batch_only():
     # two accepted drafts and the bonus token; three rejected
     assert out.num_sampled.tolist() == [3] and out.num_rejected.tolist() == [3]
     assert s.drafts(other) is None  # a proposal for another batch runs DSpark, and the step is over
-    assert s.served is None and s.runner.asked == []
+    # the held draft launch goes out before DSpark's proposal, in stream order
+    assert s.served is None and s.runner.asked == [] and s.runner.calls == ["draft"]
+    s.runner.calls.clear()
     s.served = ib
-    assert s.drafts(ib).tolist() == [[0, 1, 2, 3, 4]] and s.drafts(ib) is None
+    assert s.drafts(ib).tolist() == [[0, 1, 2, 3, 4]]
+    # the proposal issues the held draft launch, then reads its drafts
+    assert s.runner.calls == ["draft", "ids"]
 
 
 def test_the_wrapped_sampler_shares_the_base_state():

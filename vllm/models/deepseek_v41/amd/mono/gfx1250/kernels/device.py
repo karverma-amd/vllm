@@ -468,6 +468,28 @@ def clock():
     return fx.Int64(intrin(i64(), "llvm.readsteadycounter", []))
 
 
+# (rot, ROCm/ATOM #4542 c7217c23f) runtime cluster rotation of the role index: ROT[0] = the kernel's rot argument (set at the start of
+# the traced body of a rotating build), None = identity (the hardware index, the code of a build without rotation)
+ROT = [None]
+
+
+def rot_bid():
+    """The CTA's role index: the hardware index with its cluster (of 16) shifted by ROT[0], modulo the 16 clusters. Whole clusters
+    move, so a role keeps its cluster mates and its rank in the cluster."""
+    x = fx.Int32(fx.block_idx.x)
+    r = ROT[0]
+    if r is None:
+        return fx.block_idx.x
+    return ((((x >> 4) + r) & fx.Int32(15)) * fx.Int32(16)) + (x & fx.Int32(15))
+
+
+@_ASTR.transform
+def lite_put(addr):
+    """(kt-lite) thread 0 of the CTA stores the low 32 bits of the 100 MHz steady counter at addr."""
+    if fx.thread_idx.x == 0:
+        gstore(addr, fx.Int32(clock()))
+
+
 def prefetch(addr):
     """__builtin_amdgcn_global_prefetch(p, 0)."""
     intrin(None, "llvm.amdgcn.global.prefetch", [gptr(addr), fx.Int32(0)])

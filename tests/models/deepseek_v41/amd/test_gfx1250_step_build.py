@@ -29,7 +29,7 @@ def compile_only(monkeypatch):
     monkeypatch.setenv("FLYDSL_GPU_ARCH", C.ARCH)
 
 
-def build(rows, part, rank=0, kv_rec="fp8"):
+def build(rows, part, rank=0, kv_rec="fp8", rotate=False):
     launch, info = step.build(
         rows,
         rank,
@@ -39,8 +39,9 @@ def build(rows, part, rank=0, kv_rec="fp8"):
         ndr=C.NDR,
         trd=rows // C.ROWS_PER_REQ * C.SPEC_TOKENS,
         kv_rec=kv_rec,
+        rotate=rotate,
     )
-    launch(0, 0, 0, 0, 0, 1.0, 0, 0, 0, C.NL)
+    launch(0, 0, 0, 0, 0, 1.0, 0, 0, 0, C.NL, 0)
     return launch, info
 
 
@@ -86,6 +87,22 @@ def test_the_two_packed_formats_are_two_builds():
     assert launcher_code_objects(b)[0] != fp8
     with pytest.raises(AssertionError):
         step.build(C.ROWS_PER_REQ, 0, part="draft", sources="test", kv_rec="fp4", kv_fp4=True)
+
+
+@pytest.mark.parametrize("part", ["target", "draft"])
+def test_the_rotating_build_is_its_own_code(part):
+    """The cluster rotation (`rotate`): the role index from the launch's
+    `rot` argument, and the target's start stamps; no more spills."""
+    off, _ = build(C.ROWS_PER_REQ, part)
+    on, _ = build(C.ROWS_PER_REQ, part, rotate=True)
+    (elf,) = launcher_code_objects(on)
+    assert elf != launcher_code_objects(off)[0]
+    assert Q.scratch_bytes(elf) <= SCRATCH_BOUND[part]
+
+
+def test_the_start_stamps_are_past_every_peer_written_area():
+    assert step.LITE_OFF == step.IXR_OFF + step.IXR_BYTES
+    assert step.LITE_OFF >= step.STOP_OFF + 8192 + 256 * 16 * 16
 
 
 def test_every_rank_builds_its_own_specialization():

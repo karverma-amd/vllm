@@ -6,13 +6,17 @@
 """The step kernel's runner on one TP rank: the builds, the bound tables, the
 peer buffers, three launches a step.
 
+The draft launch's deferral, the STOP check after the host preparation and
+the cluster rotation (`VLLM_DSV41_MONO_ROTATION`, `RotationVote`) follow
+ROCm/ATOM pull request 4542 (c7217c23f, `runner.SingleStepRunner`).
+
 A step is `step()` (the preparation launch: the step's inputs from vLLM's
 tensors; the target launch: Engram's lookup, 40 layers, head, sampling,
-verification; then the draft launch on the same stream: draft context, 3
-draft layers, draft head, Markov), `verify_outputs()` (the emitted
-tokens and the verdict, copied out behind the target launch so the caller's
-wait for them overlaps the draft launch) and `draft_ids()` (the next step's
-drafts).
+verification), `verify_outputs()` (the emitted tokens and the verdict,
+copied out behind the target launch), `launch_draft()` (the draft launch on
+the same stream: draft context, 3 draft layers, draft head, Markov; issued
+at the proposal, once vLLM queued its copies of the step's outputs, so they
+do not wait for it) and `draft_ids()` (the next step's drafts).
 
 Construction is collective over the TP group: every rank reaches the same
 agreements in the same order, so `MonoUnsupported` is raised on every rank or
@@ -62,6 +66,9 @@ KERNEL_MODULES = (
 ).split()
 STOP_WORDS = 16  # int32 words of a receive buffer's STOP area: [0] the STOP word, [4 + rank] the site + 1 it stopped at
 IXR_BYTES = (D.SERVE_MAX_ROWS + 24) * 512 * 8  # the index selections' exchange area past the STOP area (step.IXR_OFF)
+LITE_BYTES = 4 * D.CTAS  # a rotating build's start stamps past the exchange area (step.LITE_OFF)
+ROT_N = 4  # the cluster rotations: whole-cluster shifts 0..3 reach every split of the 8 cluster groups
+ROT_VOTE = 5  # a request's steps whose start stamps vote its rotation (one step's class is wrong ~3% of the time)
 POLL_EXPIRY_OFF = 8 << 20  # bytes into the pinned `outh`: the kernel's wait-expiry words (step.py tmo_ctx)
 STEP_MS_LIMIT = 18000.0  # a wait that runs out costs its launch >= 20 s; a step is a few ms
 EXPIRY_WORDS = 64  # the kernel's wait-expiry words at POLL_EXPIRY_OFF: one a site id below 64 (device.poll_fail)
@@ -71,6 +78,7 @@ STATS_PERIOD_MS = 100.0  # a longer start-to-start time is the wait for a reques
 NORETRY_PARAM = "/sys/module/amdgpu/parameters/noretry"
 CODEGEN_ENV = "LLVM_GFX1250_ANY_XNACK_CODEGEN"
 TIMELINE_ENV = "VLLM_DSV41_MONO_TIMELINE"
+ROTATION_ENV = "VLLM_DSV41_MONO_ROTATION"
 # the host's way through the idle time before a step (the timeline's columns, ms since the previous step's draft launch
 # completed): the samplers took the outputs, the proposal took the drafts, the next batch reached the worker, its
 # attention metadata was being built, the model's forward was entered, the launch was issued
@@ -140,7 +148,73 @@ def recv_bytes(stop_off: int, ixr_off: int) -> int:
     records and wait map past it, then the index selections' exchange area at
     `ixr_off`; rounded to 2 MB."""
     assert ixr_off > stop_off
-    return -(-(ixr_off + IXR_BYTES) // (2 << 20)) * (2 << 20)
+    return -(-(ixr_off + IXR_BYTES + LITE_BYTES) // (2 << 20)) * (2 << 20)
+
+
+def rotation_mode(value: str | None) -> str | int | None:
+    """`ROTATION_ENV`: unset or "off" builds the step without rotation;
+    "vote" rotates each request by its first steps' start stamps; "0".."3"
+    a fixed rotation (an A/B arm)."""
+    if value in (None, "", "off"):
+        return None
+    if value == "vote":
+        return value
+    if value in {str(r) for r in range(ROT_N)}:
+        return int(value)
+    raise MonoUnsupported(f"{ROTATION_ENV}={value!r}: off, vote or 0..{ROT_N - 1}")
+
+
+def rotation_class(stamps: np.ndarray) -> int | None:
+    """The late window of a target launch's CTA start stamps (`[256]` int32,
+    the steady counter's low word, by hardware CTA): the hardware queue
+    dispatches the 16 clusters to two halves of the GPU, and the 8 cluster
+    groups (cluster % 8) show 4 early and 4 late ones; the class is the late
+    window's first group, 0..7 (None: a CTA left no stamp)."""
+    a = stamps.astype(np.int64) & 0xFFFFFFFF
+    if (a == 0).any():
+        return None
+    sk = ((a - a[0] + 2**31) & 0xFFFFFFFF) - 2**31  # start offsets, wrap-safe: later = larger
+    sk = sk - np.median(sk)
+    g = sk.reshape(16, 16).mean(1).reshape(2, 8).mean(0)
+    g = g - g.mean()
+    win = np.array([[1 if (k - s) % 8 < 4 else -1 for k in range(8)] for s in range(8)], dtype=np.float64)
+    return int(np.argmax(win @ g / (np.linalg.norm(win, axis=1) * np.linalg.norm(g) + 1e-12)))
+
+
+class RotationVote:
+    """A request's cluster rotation (ROCm/ATOM #4542 `_rot_vote`): which
+    clusters share a GPU half is drawn whenever the hardware queue starts
+    after a drain, and the step runs 3-5% slower for some splits. The first
+    `ROT_VOTE` steps' classes vote (3 alike decide early); rotation
+    `(-class) % 4` puts the late window on the groups {0..3} | {4..7}."""
+
+    def __init__(self, rank: int):
+        self.rank, self.rot, self.changes = rank, 0, 0
+        self.request, self.history, self.left = None, [], ROT_VOTE
+
+    def begin(self, request) -> None:
+        """The step's requests: another request votes anew."""
+        if request != self.request:
+            self.request, self.history, self.left = request, [], ROT_VOTE
+
+    def add(self, stamps: np.ndarray) -> None:
+        """One step's start stamps."""
+        c = rotation_class(stamps)
+        if c is None or self.left <= 0:
+            return
+        h = self.history
+        h.append(c % ROT_N)
+        self.left -= 1
+        p = max(range(ROT_N), key=h.count)
+        if h.count(p) >= 3 or len(h) >= ROT_VOTE:
+            self.left = 0
+            d = (-p) % ROT_N
+            self.changes += int(d != self.rot)
+            logger.info(
+                "gfx1250 step: cluster class %d, rotation %d -> %d (rank %d, %d changes so far)",
+                p, self.rot, d, self.rank, self.changes,
+            )
+            self.rot = d
 
 
 def expiry_bytes(params: dict) -> int:
@@ -274,6 +348,8 @@ class StepRunner:
             max(self.scratch["outh"].numel(), POLL_EXPIRY_OFF + expiry_bytes(WP.params_from())),
             dtype=torch.uint8, pin_memory=True,
         )
+        if (M.IXR_BYTES, M.LITE_OFF, M.LITE_BYTES) != (IXR_BYTES, M.IXR_OFF + IXR_BYTES, LITE_BYTES):
+            raise MonoUnsupported("receive buffer: the exchange area or the start stamps moved")
         nbytes = recv_bytes(M.STOP_OFF, M.IXR_OFF)
         # fine-grained: the step's few-word peer pushes (Markov, sampling) waited ~80-100 us for an uncached store
         try:
@@ -292,6 +368,15 @@ class StepRunner:
         self._stop_ready = torch.cuda.Event()
         self._stop_ready.record()
         self._owed = False
+        # the cluster rotation (`RotationVote`): the launch's `rot` argument; while a request votes, its target
+        # launches' start stamps are copied with the STOP area
+        self._rotation = rotation_mode(os.environ.get(ROTATION_ENV))
+        self._vote = RotationVote(self.rank)
+        if isinstance(self._rotation, int):
+            self._vote.rot = self._rotation
+        self._lite = self.peer.bytes[M.LITE_OFF : M.LITE_OFF + LITE_BYTES].view(torch.int32)
+        self._lite_host = torch.zeros(D.CTAS, dtype=torch.int32, pin_memory=True)
+        self._lite_owed = False
         self._stats = StepStats()
         # the verify's accepted drafts of the last step, in the page-locked copy of its outputs (slot 0's verdict)
         self._accepted = self.scratch["outh"][2 * SP.OUT_SLOT_BYTES : 2 * SP.OUT_SLOT_BYTES + 4].view(torch.int32)
@@ -306,8 +391,9 @@ class StepRunner:
         self._ptab = torch.zeros(len(self._prep_keys), dtype=torch.int64, device=self.device)
         self._prep_bound = None
         self._sources = source_digest("gfx1250/kernels", "gfx1250/plan")  # (the width plan's rules decide traced code)
-        self._graph: tuple | None = None
+        self._graph: tuple | None = None  # (key, {rotation: the step's CUDA graph})
         self._seen = None
+        self._draft_pending: tuple | None = None  # the last step's draft launch arguments (`launch_draft`)
         self._ev_target = torch.cuda.Event()
         self.verify_ready = torch.cuda.Event()
         self.output_stream = torch.cuda.Stream()
@@ -318,9 +404,10 @@ class StepRunner:
         self.launchers = self._build()
         self._fast: list = [None, None, None]
         logger.info(
-            "gfx1250 step: built in %.1f s, %.1f MB scratch, %.1f MB receive, kv %s%s (rank %d)",
+            "gfx1250 step: built in %.1f s, %.1f MB scratch, %.1f MB receive, kv %s%s%s (rank %d)",
             time.perf_counter() - t0, sum(t.numel() for t in self.scratch.values()) / 2**20,
-            nbytes / 2**20, kv_rec, "" if forced is None else f", forced acceptance {forced}", self.rank,
+            nbytes / 2**20, kv_rec, "" if forced is None else f", forced acceptance {forced}",
+            "" if self._rotation is None else f", cluster rotation {self._rotation}", self.rank,
         )
 
     # ------------------------------------------------------------ builds
@@ -335,7 +422,7 @@ class StepRunner:
         M = self.K["step"]
         built = [
             M.build(ROWS_PER_REQ, self.rank, NL=NL, ndr=NDR, trd=D.DSPARK_W, part=part,
-                    sources=self._sources, kv_rec=self.kv_rec)
+                    sources=self._sources, kv_rec=self.kv_rec, rotate=self._rotation is not None)
             for part in ("target", "draft")
         ]
         look, S = self.tables.lookup, self.scratch
@@ -370,12 +457,13 @@ class StepRunner:
 
     def _launch_args(self, table: torch.Tensor | None = None, layers: int = NL) -> tuple:
         """A launch's arguments: the first four ranks' receive buffers, the
-        hand-off counters, the softmax scale, the pointer tables, and the
-        target layer range (every layer: 0 .. `layers`)."""
+        hand-off counters, the softmax scale, the pointer tables, the
+        target layer range (every layer: 0 .. `layers`) and the cluster
+        rotation."""
         t = self.tables
         return (
             *self.recv[:4], self.scratch["cnt"].data_ptr(), self.softmax_scale,
-            (t.fptab if table is None else table).data_ptr(), t.tp.data_ptr(), 0, layers,
+            (t.fptab if table is None else table).data_ptr(), t.tp.data_ptr(), 0, layers, self._vote.rot,
         )
 
     def _launch(self, i: int, args: tuple) -> None:
@@ -515,7 +603,8 @@ class StepRunner:
         self, input_ids, positions, table_rows, window_tables, compressed_tables, state_tables,
         lookback, req_ids, temperatures, top_ps, seeds=None, draft_temperatures=None, marks: dict | None = None,
     ) -> None:
-        """One step's three launches, on the current stream.
+        """One step's preparation and target launches, on the current stream;
+        its draft launch is held for `launch_draft`.
 
         Args:
             input_ids, positions, table_rows: `[rows]`, as `inputs.fill_step`.
@@ -538,9 +627,9 @@ class StepRunner:
         rows = input_ids.numel()
         if rows != len(req_ids) * ROWS_PER_REQ or rows != ROWS_PER_REQ:
             raise MonoUnsupported(f"{rows} rows for {len(req_ids)} requests")
+        self.launch_draft()  # a previous step's draft no proposal issued: before this target, in stream order
         self.verify_ready.synchronize()  # the pinned sampling rows the previous launch read are free
         self._last_step = (positions, req_ids)
-        self._check_previous()
         timed = self._timeline is not None
         if timed:
             torch.cuda.synchronize()
@@ -548,22 +637,37 @@ class StepRunner:
         self.sampling.fill(req_ids, temperatures, top_ps, seeds, draft_temperatures=draft_temperatures)
         self.tables.bind_step(window_tables, compressed_tables)
         key = (self._bind_prep(input_ids, positions, table_rows, state_tables, lookback), self.tables._tables_key)
+        # The previous launch's STOP area: its copy queues behind that step's draft launch for GPU room, so this
+        # step's host preparation, which needs none of it, runs first.
+        self._check_previous()
+        vote = self._vote
+        if self._rotation == "vote":
+            vote.begin(tuple(req_ids))
+            if self._lite_owed:  # the previous launch's start stamps, copied with its STOP area
+                self._lite_owed = False
+                if vote.left > 0:
+                    vote.add(self._lite_host.numpy())
 
         def first() -> None:
             self._prepare(rows)
             self._launch(TARGET, (*self._launch_args(), torch.cuda.current_stream()))
 
         if self._graph is not None and self._graph[0] == key:
-            self._graph[1].replay()
+            self._graph[1][vote.rot].replay()
         elif self._seen == key and self._fast[PREP] is not None and self._fast[TARGET] is not None:
             # the same addresses as the previous eager step: capture, then replay. A key change (vLLM rebuilt a
-            # table) captures again.
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, capture_error_mode="thread_local"):
-                first()
-            self._graph = (key, graph)
-            logger.info("gfx1250 step: captured the step graph (rank %d)", self.rank)
-            graph.replay()
+            # table) captures again. Voting: a graph a rotation (the launch's argument is baked into it), every one
+            # now, so a later vote replays one that exists.
+            graphs, cur = {}, vote.rot
+            for rot in range(ROT_N) if self._rotation == "vote" else (cur,):
+                vote.rot = rot
+                graphs[rot] = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graphs[rot], capture_error_mode="thread_local"):
+                    first()
+            vote.rot = cur
+            self._graph = (key, graphs)
+            logger.info("gfx1250 step: captured the step graph, %d rotations (rank %d)", len(graphs), self.rank)
+            graphs[cur].replay()
         else:
             self._seen = key
             first()
@@ -574,10 +678,10 @@ class StepRunner:
             t0, e0, e1 = self._stamps
             stamps = self.scratch["tcom"].view(torch.int64)[t0:e1].cpu().numpy()
             target = step_ms(int(stamps[0]), stamps[e0 - t0 :])
-        self._launch(DRAFT, (*self._launch_args(), torch.cuda.current_stream()))
+        self._draft_pending = (*self._launch_args(), torch.cuda.current_stream())
         self._steps += 1
-        self.sampling.launched()
         if timed:
+            self.launch_draft()
             torch.cuda.synchronize()
             t_draft = time.perf_counter()
             done = self._t_done
@@ -611,6 +715,9 @@ class StepRunner:
             self._stop_host.copy_(self._stop, non_blocking=True)
             t0, _, e1 = self._stamps
             self._stamps_host.copy_(self.scratch["tcom"].view(torch.int64)[t0:e1], non_blocking=True)
+            if self._rotation == "vote" and self._vote.left > 0:  # only while the request votes
+                self._lite_host.copy_(self._lite, non_blocking=True)
+                self._lite_owed = True
             self._stop_ready.record()
             self._owed = True
         out.record_stream(cur)
@@ -629,8 +736,21 @@ class StepRunner:
         target launch (after the final norm), a view."""
         return self.scratch["xh"][: rows * D.HID * 2].view(torch.bfloat16).view(rows, D.HID)
 
+    def launch_draft(self) -> None:
+        """The last step's draft launch, held back from `step` until the
+        caller queued its copies of the step's outputs (vLLM's sampled-token
+        D2H, started before the proposal): queued behind the draft, they and
+        the host's next step waited for it. Every rank issues it once, at the
+        proposal, at the next step or before another path takes over."""
+        args, self._draft_pending = self._draft_pending, None
+        if args is None:
+            return
+        self._launch(DRAFT, args)
+        self.sampling.launched()
+
     def forget_drafts(self, req_ids=None) -> None:
         """Another path drew these requests' next drafts."""
+        self.launch_draft()
         self.sampling.forget(req_ids)
 
     def close(self) -> None:
