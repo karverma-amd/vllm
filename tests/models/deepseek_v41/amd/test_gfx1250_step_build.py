@@ -148,7 +148,7 @@ def test_the_draft_stamps_are_a_draft_only_measurement_build():
 
 
 def test_the_layer_stamps_are_a_measurement_build_of_both_launches():
-    """`layer_stamps` adds every CTA's stamps of each layer's five points:
+    """`layer_stamps` adds every CTA's stamps of each layer's points:
     both launches' code differs, within the scratch bounds, and the stamps
     lie past the start stamps, inside the receive buffer's 2 MB of slack."""
     for part in ("target", "draft"):
