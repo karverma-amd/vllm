@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 # Ported from ROCm/ATOM c7217c23f (pull request 4542): atom/models/deepseek_v41/mono/gfx1250/kernels/step.py
 # ruff: noqa
 # fmt: off
-# Copyright (c) 2026 ATOM Project Contributors
 """The whole decode step as one persistent FlyDSL kernel (4-GPU TP, one build per rank and target width).
 
   target entry   the input ids' embedding -> block state (R = 4 copies, pre (1,0,0,0)) -> layer 0's attention front
@@ -62,7 +62,7 @@ FPTRS = ['R', 'y', 'pre', 'post', 'comb', 'fnh', 'fnl', 'hsc', 'hbs', 'nw', 'gat
 ATAB = ("x8 xs wqkv wqkv_s qnw kvnw wqb wqb_s kv sel sink rcos rsin woa woa_s wob wob_s qkv_part qkv ss qr8 qrs kvn q "
         "apart aml o8 os_ y8 ys ypart out opart tpout").split() + [f"recv{o}" for o in range(D.TP)]   # attention pointers (after FPTRS in fp); recv0..: the TP ranks' receive buffers
 LKEYS = ("wqkv wqkv_s wqb wqb_s woa woa_s wob wob_s qnw kvnw sink fnh fnl hsc hbs nw gate gbias "
-         "afnh afnl ahsc ahbs anw mw13 ms13 mw2 ms2 rcos rsin shplane ksel knsel kring lflags iqw iqws iww cwkv cnw cape cwk cknw cplan wplan ccap wcap cmain crpp cprow cplane ckv cscore cstate btab bstride slots ibat ibound iplane irpp ilog ilw isel irow imain ibmax icand engw engws enggw engemb iscale kwd kws kmd kms gatef").split()   # ksel/knsel: the layer's topk owner's selection; kring: ring start row   # rcos/rsin: this layer's RoPE row table (window or global, by the layer's ratio)   # a*: the attention front at the END of layer Ly = layer Ly+1's weights (host fills)
+         "afnh afnl ahsc ahbs anw mw13 ms13 mw2 ms2 rcos rsin shplane ksel knsel kring lflags iqw iqws iww cwkv cnw cape cwk cknw cplan wplan ccap wcap cmain crpp cprow cplane ckv cscore cstate btab bstride slots ibat ibound iplane irpp ilog ilw isel irow imain ibmax icand engw engws enggw engemb iscale kwd kws kmd kms gatef wkv wstr wbt wbts mkv mstr msh istr").split()   # ksel/knsel: the layer's topk owner's selection; kring: ring start row   # rcos/rsin: this layer's RoPE row table (window or global, by the layer's ratio)   # a*: the attention front at the END of layer Ly = layer Ly+1's weights (host fills)
 BLOCK = 2 * THREADS   # (16-wave CTA) the step body's launch: waves 0..7 the step, 8..15 the helpers (target_layer)
 WAVES_PER_EU = 4      # the step body's occupancy hint (FlyDSL rocdl.waves_per_eu): caps its VGPRs at 256
 RECV_HALF = D.RECV_SLOTS * D.TP_TG * 16 + D.RECV_TAIL   # bytes a parity half of a receive buffer (TP regions + tail)
@@ -265,17 +265,21 @@ CODE_PF_KB = 160   # the target entry's L2 code prefetch: the layer loop's hot c
 
 
 def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sources="", moe_ids="ids", split=False,
-          index_fp4=False, kv_fp4=False):
+          index_fp4=False, kv_fp4=False, kv_rec=False):
     """The step kernel for TR target rows (TR // 6 requests) and trd draft rows (5 a request); NL target layers (NL < 40
     and ndr 0: a bring-up / shadow build of the first layers only). part: "all" (one launch), or the step as two launches
     on one stream: "target" (entry, target layers, head, sampling, verification) then "draft" (draft context, metadata,
     draft layers, draft head, Markov) -- the host reads the verdict after the first while the second runs.
     sources: the kernel sources' digest (the runner's atom.mono.plan.build_key.source_digest of this directory). Every
     parameter is in `keyed`, which the kernel and the launcher reference: all of them reach FlyDSL's JIT cache key (an edit to a helper
-    the cache walk does not reach still rebuilds)."""
+    the cache walk does not reach still rebuilds).
+    rotate: the launch's `rot` argument shifts the role index by whole clusters (`device.rot_bid`) and the target launch stamps each
+    CTA's start at LITE_OFF (the runner's rotation vote); without it `rot` is unread and the code is the hardware index's."""
     assert part in ("all", "target", "draft")
     assert ES.look_ok(TR), TR   # (englook) the entry's Engram row pushes fit the receive half (every served width)
-    keyed = (("TR", TR), ("rank", rank), ("NL", NL), ("ndr", ndr), ("trd", trd), ("part", part), ("sources", sources), ("moe_ids", moe_ids), ("split", split), ("index_fp4", index_fp4), ("kv_fp4", kv_fp4))
+    kv_rec = {False: False, True: "fp8", "fp8": "fp8", "fp4": "fp4"}[kv_rec]   # vLLM's caches: fp8_ds_mla, or nvfp4_ds_mla
+    assert not (kv_rec and kv_fp4), "kv_rec and kv_fp4 are two KV formats"
+    keyed = (("TR", TR), ("rank", rank), ("NL", NL), ("ndr", ndr), ("trd", trd), ("part", part), ("sources", sources), ("moe_ids", moe_ids), ("split", split), ("index_fp4", index_fp4), ("kv_fp4", kv_fp4), ("kv_rec", kv_rec))
     L = smem_layout(TR)
     TPG = TR * 10 // 3
     stx = hx.stx_dev
@@ -318,6 +322,8 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
                     b = hx.opaque_s(hx.rot_bid())
                     sm = hx.lds_base()
                     TCNT = cnt + i64((NL + NDR) * LCB)
+                    if (b == 0) & (t == 0):   # the target launch's start stamp (sample.COM_T0: the product's preparation launch writes it; vLLM's host fills the step's inputs)
+                        hx.gstore(ST.tptr(tp, "tcom") + i64(ST.SPF.COM_T0 * 8), hx.clock())
                     # the hot code -> every XCD's L2 before layer 0 (its first pass otherwise fetched it from HBM: layer 0
                     # ran ~25 us longer, in its stages' cold code)
                     hx.code_prefetch_all(t, fptr(fp, "cyc") + i64(CODE_END_OFF), CODE_PF_KB)
@@ -369,7 +375,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
                     # the draft loop's code -> L2 (its first pass fetched it from HBM: draft layer 0 ran ~12 us slower)
                     hx.code_prefetch(t, b, fptr(fp, "cyc") + i64(CODE_END_OFF + 8), 1024)
                     if fx.const_expr(part == "all"):
-                        ST.target(tp, t, b, sm, TCNT, recv, rank, head_d=4, ctx=fptr(fp, "ctxtab"), T=TR, kv_fp4=kv_fp4)
+                        ST.target(tp, t, b, sm, TCNT, recv, rank, head_d=4, ctx=fptr(fp, "ctxtab"), T=TR, kv_fp4=kv_fp4, kv_rec=kv_rec)
                     # the draft context KV (main_proj .. ring) from the target loop's taps
                     # (the draft context KV runs inside the target sampling's exchanges: ST.target(ctx=...))
                     # the draft entry: the draft block's metadata from this step's verify, then draft stage 0's attention post
@@ -379,7 +385,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
                     # its later layers do (newA: its mix / Sinkhorn in its D window)
                     if b == 0:
                         CX.draft_meta(dict(t=t, verdict=ST.tptr(tp, "verdict"), rpos=fptr(fp, "rpos"), dgeom=fptr(fp, "dgeom"),
-                                           kvw=fptr(fp, "kvw"),
+                                           kvw=fptr(fp, "kvw"), kmeta=fptr(fp, "kmeta"), kvrec=kv_rec,
                                            kmeta_d=fptr(fp, "kmeta_d"), kvw_d=fptr(fp, "kvw_d"), rpos_d=fptr(fp, "rpos_d")),
                                       TRD // DSPARK_W, DSPARK_W)
                         # (dfront) the draft metadata released on the (step-zeroed) DRAFT_FRONT counter: the draft segment waits
@@ -412,7 +418,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
             for Ly in range((lo if split and not DRS else seg_lo), (hi if split and not DRS else seg_hi)):
                 # (fx-v3) every layer, target and draft: the contract-v3 body (layer_v3); the draft segment with its
                 # shape (TRD rows, 128 experts top-3, the draft metadata) and its head input dh
-                target_layer(dict(S=sys.modules[__name__], fp=fp, cnt=cnt, scale=scale, tep=tep, rank=rank, ifp4=index_fp4, kvfp4=kv_fp4,
+                target_layer(dict(S=sys.modules[__name__], fp=fp, cnt=cnt, scale=scale, tep=tep, rank=rank, ifp4=index_fp4, kvfp4=kv_fp4, kvrec=kv_rec,
                                      TR=TRD if DRS else TR, NL=NL, L0=seg_lo, LEND=seg_hi, DRS=DRS,
                                      moe_ids="ids" if DRS else moe_ids, dh=ST.tptr(tp, "dh") if DRS else None, HWOFF=HWOFF), Ly)
         if fx.const_expr(part == "target"):   # the step's first launch ends with the head, sampling and verification
@@ -421,7 +427,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
                 b = hx.opaque_s(hx.rot_bid())
                 sm = hx.lds_base()
                 ST.target(tp, t, b, sm, cnt + i64((NL + NDR) * LCB), recv, rank, head_d=4,
-                         ctx=_ctxtab(fp, NDR), T=TR, kv_fp4=kv_fp4, codeend=fptr(fp, "cyc") + i64(CODE_END_OFF), done=False,
+                         ctx=_ctxtab(fp, NDR), T=TR, kv_fp4=kv_fp4, kv_rec=kv_rec, codeend=fptr(fp, "cyc") + i64(CODE_END_OFF), done=False,
                          tep=tep)
                 if t == 0:   # this CTA's exit stamp (sample.COM_EXIT: the host's poll-timeout check, ``runner.launch``)
                     hx.gstore(ST.tptr(tp, "tcom") + i64((ST.SPF.COM_EXIT + b) * 8), hx.clock())
@@ -445,7 +451,8 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
     def launch(recv0: Int64, recv1: Int64, recv2: Int64, recv3: Int64, cnt: Int64, scale: fx.Float32, fp: Int64,
                tp: Int64, lo: fx.Int32, hi: fx.Int32, rot: fx.Int32, stream: fx.Stream = fx.Stream(None)):
         """recv0..3: the first 4 ranks' receive buffers (the others': the pointer table, ATAB recv4..); cnt: the step's zeroed handoff counters; scale: the
-        attention softmax scale; fp: the pointer table (FPTRS, ATAB, layer rows); tp: the step tail's table."""
+        attention softmax scale; fp: the pointer table (FPTRS, ATAB, layer rows); tp: the step tail's table; rot: the cluster
+        rotation 0..3 (a rotating build's; unread otherwise)."""
         _ = keyed
         body(recv0, recv1, recv2, recv3, cnt, scale, fp, tp, lo, hi, rot).launch(
             grid=(CTAS,), block=(BLOCK,), smem=SMEM, cluster=(CL, 1, 1), stream=stream)
@@ -648,13 +655,22 @@ def layer_part(E, Ly, part):
     lz.update({k: ltab(fp, Ly, k) for k in "wqkv wqkv_s wqb wqb_s woa woa_s wob wob_s qnw kvnw sink rcos rsin".split()})
     Lx = smem_layout(TR)
     c = S.LazyC(lz, **dict(Lx, t=t, b=b, w=w, l=l, sm=sm, scale=E["scale"], stx=hx.stx_dev, rank=rank, xcpol=0, ifp4=E["ifp4"],
-                                kvfp4=E.get("kvfp4", False)))
+                                kvfp4=E.get("kvfp4", False), kvrec=E.get("kvrec", False)))
     c["rpos"] = fptr(fp, "rpos" + DSUF)
     c._th.update(kmeta=lambda: fptr(fp, "kmeta" + DSUF), kvw=lambda: fptr(fp, "kvw" + DSUF),
                  ksel=ltab(fp, Ly, "ksel"), knsel=ltab(fp, Ly, "knsel"))
     for k_ in ("kmeta", "knsel", "ksel", "kvw"):
         dict.__setitem__(c, k_, None)
-    c["kring_off"] = fx.Int32(ltab(fp, Ly, "kring")())
+    if fx.const_expr(c["kvrec"]):   # vLLM's caches: the layer's sliding-window cache, its block table, its kv source's cache
+        # (and its RoPE table, vLLM's cos_sin_cache: LKEYS rcos its base, the sin half after a position's 32 cos)
+        c._th.update(rsin=lambda: ltab(fp, Ly, "rcos")() + i64(D.RCS // 2 * 4))
+        c._th.update(wkv=ltab(fp, Ly, "wkv"), wstr=ltab(fp, Ly, "wstr"), wbt=ltab(fp, Ly, "wbt"),
+                     wbts=lambda: fx.Int32(ltab(fp, Ly, "wbts")()), mkv=ltab(fp, Ly, "mkv"), mstr=ltab(fp, Ly, "mstr"),
+                     msh=lambda: fx.Int32(ltab(fp, Ly, "msh")()))
+        for k_ in ("wkv", "wstr", "wbt", "wbts", "mkv", "mstr", "msh"):
+            dict.__setitem__(c, k_, None)
+    else:
+        c["kring_off"] = fx.Int32(ltab(fp, Ly, "kring")())
     if fx.const_expr(c["kvfp4"]):   # FP4 KV: the layer's window ring planes and its kv owner's main pool planes
         c._th.update(kwd=ltab(fp, Ly, "kwd"), kws=ltab(fp, Ly, "kws"), kmd=ltab(fp, Ly, "kmd"), kms=ltab(fp, Ly, "kms"))
         for k_ in ("kwd", "kws", "kmd", "kms"):
@@ -896,7 +912,7 @@ def layer_part(E, Ly, part):
                            cwk=ltab(fp, Ly, "cwk")(), cknw=ltab(fp, Ly, "cknw")(), cplan=ltab(fp, Ly, "cplan")(),
                            wplan=ltab(fp, Ly, "wplan")(), ccap=fx.Int32(ltab(fp, Ly, "ccap")()), wcap=fx.Int32(ltab(fp, Ly, "wcap")()),
                            cmain=fx.Int32(ltab(fp, Ly, "cmain")()), crpp=fx.Int32(ltab(fp, Ly, "crpp")()),
-                           cprow=fx.Int32(ltab(fp, Ly, "cprow")()), cplane=ltab(fp, Ly, "cplane")(), cscale=ltab(fp, Ly, "iscale")(), ckv=ltab(fp, Ly, "ckv")(),
+                           cprow=fx.Int32(ltab(fp, Ly, "cprow")()), cplane=ltab(fp, Ly, "cplane")(), cscale=ltab(fp, Ly, "iscale")(), istr=ltab(fp, Ly, "istr")(), ckv=ltab(fp, Ly, "ckv")(),
                            cscore=ltab(fp, Ly, "cscore")(), cstate=ltab(fp, Ly, "cstate")(), btab=ltab(fp, Ly, "btab")(),
                            bstride=fx.Int32(ltab(fp, Ly, "bstride")()), slots=ltab(fp, Ly, "slots")(), crflag=crf, crtag=crtag)
                 if b >= CS.CROW0:   # (the compressor rows read the GEMM's partials; the CTAs before CROW0 have no row)
@@ -918,7 +934,7 @@ def layer_part(E, Ly, part):
                             ilog=ltab(fp, Ly, "ilog")(), ilw=fx.Int32(ltab(fp, Ly, "ilw")()), isel=ltab(fp, Ly, "isel")(),
                             irow=ltab(fp, Ly, "irow")(), cprow=fx.Int32(ltab(fp, Ly, "cprow")()), imain=fx.Int32(ltab(fp, Ly, "imain")()),
                             iq_out=fptr(fp, "iq_out"), iqs_out=fptr(fp, "iqs_out"), iw_out=fptr(fp, "iw_out"),
-                            iscale=ltab(fp, Ly, "iscale")(),
+                            iscale=ltab(fp, Ly, "iscale")(), istr=ltab(fp, Ly, "istr")(),
                             prewait=lambda: SC.iq_wait(lc + i64(LY.IQ_DONE), lc + i64(LY.INDEX_QUANT), hx.opaque_v(fx.thread_idx.x), iqonly, NIQC),
                             early=early, crflag=crf, crtag=crtag, codeend=fptr(fp, "cyc") + i64(CODE_END_OFF), niq=NIQC)
                 cs_._th["seltag"] = lambda: hx.epoch32(tep, Ly, 3)   # (the layer's irow tag, made where used: no value live across the chain)

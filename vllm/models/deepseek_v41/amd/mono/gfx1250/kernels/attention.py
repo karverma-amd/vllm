@@ -21,6 +21,7 @@ import flydsl.expr as fx
 from flydsl.compiler.ast_rewriter import ASTRewriter
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import gpu, range_constexpr
+from flydsl.expr import math as fmath
 
 from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import device as hx
 from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import dims as D
@@ -59,6 +60,14 @@ KG_MAIN_DATA, KG_MAIN_SCALE = 256, 32
 KG_WIN_DATA, KG_WIN_SCALE = 512, 16
 KG_MAIN_FP4_BYTES, KG_WIN_FP8_BYTES = KG_MAIN_DATA + KG_MAIN_SCALE, KG_WIN_DATA + KG_WIN_SCALE
 KMETA = 4   # kmeta words a token: first, count, (table offset), base
+# vLLM's KV (kv_rec builds): both key sources hold fp8_ds_mla records in blocks (rec_addr) -- a layer's own
+# sliding-window cache, its window positions found through the cache group's block table, and its kv source's
+# compressed cache, whose records the selection names by slot. kmeta is then a token's window: its first position, its
+# length (0: a pad row), its request's block-table row, -.
+REC, NOPE, WBLK_SH, REC_FLOOR = D.REC, D.NOPE, D.WBLK_SH, D.REC_FLOOR   # (the cache formats: dims)
+KG_REC_SLOT = REC + 16   # a staged record in LDS: its data bytes, then its 8 scale bytes (16 B copied)
+KG_STG = max(KG_WIN_FP8_BYTES, KG_REC_SLOT)   # LDS bytes a staged key row
+KG_WIN = D.WINDOW + D.DSPARK_W   # the most window keys of a row (the draft's non-causal rows)
 WG = CL + 4   # LDS row of the merge weights (16 + 1/den, padded to 16 B)
 HP = HD + 8
 F32, I32, BF16 = fx.Float32, fx.Int32, fx.BFloat16
@@ -67,19 +76,34 @@ F32, I32, BF16 = fx.Float32, fx.Int32, fx.BFloat16
 NORM_EPS = D.RMS_EPS   # q_norm / kv_norm eps (config.rms_norm_eps)
 
 
+def rope_ty(c):
+    """The element type of the layer's RoPE table."""
+    return F32 if kv_rec_of(c) else BF16
+
+
+def rope_ld(c, which, p, fi, n=1):
+    """n cos (which "rcos") or sin ("rsin") values of rotation pairs fi .. at position p (int64), a scalar or an
+    n-vector of the table's element type (rope_ty; either converts with .to(F32)). The product's tables are bf16
+    [positions][32], one each; vLLM's (kv_rec builds) is one f32 cos_sin_cache [positions][RCS]: a position's 32 cos,
+    then its 32 sin, c["rcos"] its base and c["rsin"] its base past the cos."""
+    if kv_rec_of(c):
+        return hx.gload(c[which] + (p * D.RCS + i64(fi)) * 4, F32, n, align=4)
+    return hx.gload(c[which] + (p * 32 + i64(fi)) * 2, BF16, n)
+
+
 def rope_cs(c, r, fi):
     """cos / sin of rotation pair fi of row r: the product's bf16 cos_cache / sin_cache [pos][32] at the row's position
     rpos[r] (int64)."""
     p = hx.gload(c["rpos"] + i64(r) * 8, fx.Int64)
-    return (hx.gload(c["rcos"] + (p * 32 + i64(fi)) * 2, BF16).to(F32),
-            hx.gload(c["rsin"] + (p * 32 + i64(fi)) * 2, BF16).to(F32))
+    return (rope_ld(c, "rcos", p, fi).to(F32),
+            rope_ld(c, "rsin", p, fi).to(F32))
 
 
 def rope_cs16(c, row, f0):
     """pairs f0..f0+15 of row: [4][4] f32 lists (cos, sin)."""
     p = hx.gload(c["rpos"] + i64(row) * 8, fx.Int64)
-    cv = hx.gload(c["rcos"] + (p * 32 + i64(f0)) * 2, BF16, 16)
-    sv = hx.gload(c["rsin"] + (p * 32 + i64(f0)) * 2, BF16, 16)
+    cv = rope_ld(c, "rcos", p, f0, 16)
+    sv = rope_ld(c, "rsin", p, f0, 16)
     return ([[cv[4 * k + e].to(F32) for e in range(4)] for k in range(4)],
             [[sv[4 * k + e].to(F32) for e in range(4)] for k in range(4)])
 
@@ -89,9 +113,74 @@ def i64(x):
 
 
 def kv_fp4_of(c):
-    """Whether the stage context's build stores FP4 KV (trace-time; a plain call: a method call on `c` inside a runtime
+    """Whether the stage context's build reads its keys as packed rows staged in LDS and decoded there (FP4 KV, or
+    vLLM's records: kv_rec_of), not as BF16 pool rows (trace-time; a plain call: a method call on `c` inside a runtime
     if makes the AST rewriter carry `c` as the if's state)."""
-    return bool(c.get("kvfp4", False))
+    return bool(c.get("kvfp4", False)) or kv_rec_of(c)
+
+
+def kv_rec_of(c):
+    """Whether the stage context's build reads and writes vLLM's caches (trace-time): c["kvrec"] "fp8" -- fp8_ds_mla
+    records in both caches -- or "fp4" (kv_rec4_of)."""
+    return bool(c.get("kvrec", False))
+
+
+def kv_rec4_of(c):
+    """Whether the build's caches are vLLM's nvfp4_ds_mla family (trace-time): the sliding-window cache holds V4.1
+    records (D.REC_WIN_V41 bytes: 512 E4M3 dims with the RoPE dims, then a UE8M0 code a 32 dims) and the compressed
+    cache NVFP4 records (D.REC_MAIN_FP4 bytes: 512 E2M1 dims, then an E4M3 scale a 16 dims) -- the encodings of the
+    kernel's FP4 KV (a window row MXFP8, a main row FP4), a record's data and scales adjacent where FP4 KV keeps them
+    in two planes, so a staged record is byte for byte FP4 KV's staged row."""
+    return c.get("kvrec", False) == "fp4"
+
+
+def row_addr(base, stride, shift, slot, rowb):
+    """The byte address of record `slot` of a cache of `rowb`-byte records at `base`: its block slot >> shift starts at
+    base + block * stride (bytes), its records adjacent (a V4.1 / NVFP4 record keeps its scales after its values)."""
+    return base + i64(slot >> shift) * stride + i64((slot & ((I32(1) << shift) - 1)) * rowb)
+
+
+def rec_addr(base, stride, shift, slot):
+    """(data, scales) byte addresses of record `slot` of a packed fp8_ds_mla cache at `base`: its block slot >> shift
+    starts at base + block * stride (bytes: the cache tensor's stride(0), a padded page); the block's 1 << shift records
+    of REC bytes come first, then 8 scale bytes a record."""
+    one = I32(1) << shift
+    off = slot & (one - 1)
+    page = base + i64(slot >> shift) * stride
+    return page + i64(off * REC), page + i64(one * REC + off * 8)
+
+
+def rec_code(amax):
+    """The UE8M0 code of a record's 64-block of largest magnitude `amax`: the biased exponent of the smallest power of
+    two >= max(amax, REC_FLOOR) / 448, the quotient rounded to nearest (r = RN(1 / 448), one fma residual: the IEEE
+    division; records.code_of on the host)."""
+    x = fx.max(amax, F32(REC_FLOOR))
+    q = x * F32(1.0 / 448.0)
+    q = F32(fmath.fma(F32(fmath.fma(F32(0.0) - q, F32(448.0), x)), F32(1.0 / 448.0), q))
+    bits = q.bitcast(I32)
+    return ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).select(I32(1), I32(0))
+
+
+def rec_lane8(xr):
+    """A window record's NoPE share of a lane: its 8 adjacent dims (f32 of BF16 values, 8 lanes a 64-dim block) -> (the
+    block's UE8M0 code, 2 words of E4M3 bytes: clamp(x * 2^(127 - code), +-448), RNE)."""
+    am = abs(xr[0])
+    for e in range(1, 8):
+        am = fx.max(am, abs(xr[e]))
+    for o in range(3):
+        am = fx.max(am, am.shuffle_xor(1 << o, 32))
+    code = rec_code(am)
+    inv = inv_pow2(code)
+    cl = [fx.min(fx.max(xr[e] * inv, F32(-448.0)), F32(448.0)) for e in range(8)]
+    return code, [hx.cvt_pk_fp8_w(hx.cvt_pk_fp8_w(0, cl[4 * h], cl[4 * h + 1], False), cl[4 * h + 2], cl[4 * h + 3], True)
+                  for h in range(2)]
+
+
+def win_slot(c, breq, pos):
+    """The slot of position `pos` in the layer's sliding-window cache, through request row `breq` of its cache group's
+    block table (int32 [requests][wbts], WBLK tokens a block)."""
+    blk = hx.gload(c["wbt"] + i64(breq * c["wbts"] + (pos >> WBLK_SH)) * 4, I32)
+    return (blk << WBLK_SH) + (pos & ((1 << WBLK_SH) - 1))
 
 
 def smem_layout(TR):
@@ -101,7 +190,7 @@ def smem_layout(TR):
     for name, nbytes in (("k", RPC * 48 * HP * 2), ("q", QV * HP * 2), ("s", QV * 48 * 4), ("p", QV * KP * 2),
                          ("m", QV * 4), ("l", QV * 4), ("red", QV * 5 * 4), ("red2", QV * 5 * 4),
                          ("wgt", QV * WG * 4), ("ids", RPC * KC * 4), ("kvl", 16),
-                         ("stg", RPC * KC * KG_WIN_FP8_BYTES)):   # (FP4 KV) the raw key rows, a 528 B slot a key
+                         ("stg", RPC * KC * KG_STG)):   # (packed KV) the raw key rows, a KG_STG B slot a key
         o[name] = off
         off += nbytes
     return dict(TR=TR, MT=(TR + 15) // 16, RPC=RPC, QV=QV, o=o, SMEM=off, LDS=off + 512)
@@ -557,6 +646,29 @@ def kv_fp8_lane8(xr):
                   for h in range(2)]
 
 
+def rope_cs4(c, ppos, fip):
+    """(cos, sin) of rotation pairs fip .. fip + 3 at position ppos (int64): 4-vectors (rope_ld)."""
+    return rope_ld(c, "rcos", ppos, fip, 4), rope_ld(c, "rsin", ppos, fip, 4)
+
+
+@ASTRewriter.transform
+def _kv_rec_store(c, kw, c8, is_r, rot):
+    """(kv_rec) a lane's 8 dims c8 .. of a window row (bf16, rotated) -> its share of the fp8_ds_mla record at slot kw
+    of the layer's sliding-window cache, as vLLM's writer encodes it
+    (fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert): the 448 NoPE dims as E4M3 with a UE8M0 scale a 64-block (8
+    lanes), the 64 RoPE dims as bf16; the lane of a block's first dims stores its scale byte, the RoPE block's the
+    record's pad byte."""
+    code, wds = rec_lane8([rot[e].to(F32) for e in range(8)])
+    data, scales = rec_addr(c["wkv"], c["wstr"], I32(WBLK_SH), fx.max(kw, I32(0)))
+    if kw >= 0:
+        if is_r:
+            c["stx"](data + i64(NOPE + (c8 - NOPE) * 2), fx.Vector.from_elements(rot, BF16))
+        else:
+            c["stx"](data + i64(c8), fx.Vector.from_elements(wds, I32))
+        if c8 % 64 == 0:
+            c["stx"](scales + i64(c8 // 64), is_r.select(I32(0), code).to(fx.Int8))
+
+
 KV_CTA0 = 224   # the kv CTAs: the Apub publishers (no A GEMV), ceil(TR / 4) of them
 
 
@@ -572,15 +684,19 @@ def stage_kv(c):
     nwv = fx.Vector.filled(8, 0.0, F32)
     ppos = fx.Int64(0)
     kw = I32(-1)
-    cv4 = fx.Vector.filled(4, 0.0, BF16)
-    sv4 = fx.Vector.filled(4, 0.0, BF16)
+    cv4 = fx.Vector.filled(4, 0.0, rope_ty(c))
+    sv4 = fx.Vector.filled(4, 0.0, rope_ty(c))
     if kvc:   # (kvpre) the A2-independent loads first: kvnw, the position -> cos / sin, the ring row
         nwv = hx.gload(c["kvnw"] + i64(c8p) * 4, F32, 8)
         ppos = hx.gload(c["rpos"] + i64(rp_) * 8, fx.Int64)
-        kw = hx.gload(c["kvw"] + i64(rp_) * 4, I32)
         fip = fx.max((c8p - (HD - 64)) // 2, I32(0))
-        cv4 = hx.gload(c["rcos"] + (ppos * 32 + i64(fip)) * 2, BF16, 4)
-        sv4 = hx.gload(c["rsin"] + (ppos * 32 + i64(fip)) * 2, BF16, 4)
+        if fx.const_expr(kv_rec_of(c)):
+            # the row's record slot in the layer's sliding-window cache (a pad row, window length 0: not written)
+            kw = (hx.gload(c["kmeta"] + i64(rp_ * KMETA + 1) * 4, I32) > 0).select(
+                win_slot(c, hx.gload(c["kmeta"] + i64(rp_ * KMETA + 2) * 4, I32), I32(ppos)), I32(-1))
+        else:
+            kw = hx.gload(c["kvw"] + i64(rp_) * 4, I32)
+        cv4, sv4 = rope_cs4(c, ppos, fip)
     if fx.const_expr("a2flag" in c):   # (v3 e3) the kv blocks of A2 (and their ss share)
         if kvc & (t < 32):
             hx.get(c["a2flag"] + i64(QL // 32 + fx.min(t, I32(NQKV // 32 - QL // 32 - 1))) * 8, c["a2tag"], 8)
@@ -606,6 +722,8 @@ def stage_kv(c):
                     x1 = o8v[e + 1].to(F32)
                     rot.append(is_r.select(x0 * cs - x1 * sn, x0).to(BF16))
                     rot.append(is_r.select(x0 * sn + x1 * cs, x1).to(BF16))
+                if fx.const_expr(kv_rec_of(c) and not kv_rec4_of(c)):
+                    _kv_rec_store(c, kw, c8, is_r, rot)
                 # the product's window row: e4m3 QAT a 32-group (rope_window._quantized_row)
                 code, wds = kv_fp8_lane8([rot[e].to(F32) for e in range(8)])
                 stp = (code << 23).bitcast(F32)
@@ -615,7 +733,17 @@ def stage_kv(c):
                     a0, a1 = hx.fp8x2_to_f32(wd, False)
                     a2, a3 = hx.fp8x2_to_f32(wd, True)
                     rot += [(a0 * stp).to(BF16), (a1 * stp).to(BF16), (a2 * stp).to(BF16), (a3 * stp).to(BF16)]
-                if fx.const_expr(kv_fp4_of(c)):
+                if fx.const_expr(kv_rec4_of(c)):
+                    # the V4.1 window record (vLLM's _rope_quant_insert_mxfp8 form): the row's E4M3 bytes, then the
+                    # UE8M0 code a 32 dims, at its slot of the layer's sliding-window cache
+                    wrec = row_addr(c["wkv"], c["wstr"], I32(WBLK_SH), fx.max(kw, I32(0)), D.REC_WIN_V41)
+                    if kw >= 0:
+                        c["stx"](wrec + i64(c8), fx.Vector.from_elements(wds, I32))
+                    if (kw >= 0) & (c8 % 32 == 0):
+                        c["stx"](wrec + i64(KG_WIN_DATA + c8 // 32), code.to(fx.Int8))
+                elif fx.const_expr(kv_rec_of(c)):
+                    pass   # (the record is out: _kv_rec_store)
+                elif fx.const_expr(kv_fp4_of(c)):
                     # FP4 KV: the window ring holds the MXFP8 row itself (rope_quant_window's): E4M3 bytes in the layer's
                     # data plane (row kw: slot * ring_slots + pos % ring_slots), the E8M0 code a 32 dims in its scale plane
                     kr = i64(kw + c["kring_off"])
@@ -648,15 +776,19 @@ def stage_kv_h(c, wh, lh, hwoff, tok):
     nwv = fx.Vector.filled(8, 0.0, F32)
     ppos = fx.Int64(0)
     kw = I32(-1)
-    cv4 = fx.Vector.filled(4, 0.0, BF16)
-    sv4 = fx.Vector.filled(4, 0.0, BF16)
+    cv4 = fx.Vector.filled(4, 0.0, rope_ty(c))
+    sv4 = fx.Vector.filled(4, 0.0, rope_ty(c))
     if kvc:   # (kvpre) the A2-independent loads first: kvnw, the position -> cos / sin, the ring row
         nwv = hx.gload(c["kvnw"] + i64(c8p) * 4, F32, 8)
         ppos = hx.gload(c["rpos"] + i64(rp_) * 8, fx.Int64)
-        kw = hx.gload(c["kvw"] + i64(rp_) * 4, I32)
         fip = fx.max((c8p - (HD - 64)) // 2, I32(0))
-        cv4 = hx.gload(c["rcos"] + (ppos * 32 + i64(fip)) * 2, BF16, 4)
-        sv4 = hx.gload(c["rsin"] + (ppos * 32 + i64(fip)) * 2, BF16, 4)
+        if fx.const_expr(kv_rec_of(c)):
+            # the row's record slot in the layer's sliding-window cache (a pad row, window length 0: not written)
+            kw = (hx.gload(c["kmeta"] + i64(rp_ * KMETA + 1) * 4, I32) > 0).select(
+                win_slot(c, hx.gload(c["kmeta"] + i64(rp_ * KMETA + 2) * 4, I32), I32(ppos)), I32(-1))
+        else:
+            kw = hx.gload(c["kvw"] + i64(rp_) * 4, I32)
+        cv4, sv4 = rope_cs4(c, ppos, fip)
     if fx.const_expr("a2flag" in c):   # (kvh) every helper wave polls the kv blocks' A2 flags itself (no CTA barrier, no clock)
         if kvc:
             ad_ = c["a2flag"] + i64(QL // 32 + fx.min(lh, I32(NQKV // 32 - QL // 32 - 1))) * 8
@@ -688,6 +820,8 @@ def stage_kv_h(c, wh, lh, hwoff, tok):
                     x1 = o8v[e + 1].to(F32)
                     rot.append(is_r.select(x0 * cs - x1 * sn, x0).to(BF16))
                     rot.append(is_r.select(x0 * sn + x1 * cs, x1).to(BF16))
+                if fx.const_expr(kv_rec_of(c) and not kv_rec4_of(c)):
+                    _kv_rec_store(c, kw, c8, is_r, rot)
                 # the product's window row: e4m3 QAT a 32-group (rope_window._quantized_row)
                 code, wds = kv_fp8_lane8([rot[e].to(F32) for e in range(8)])
                 stp = (code << 23).bitcast(F32)
@@ -697,7 +831,17 @@ def stage_kv_h(c, wh, lh, hwoff, tok):
                     a0, a1 = hx.fp8x2_to_f32(wd, False)
                     a2, a3 = hx.fp8x2_to_f32(wd, True)
                     rot += [(a0 * stp).to(BF16), (a1 * stp).to(BF16), (a2 * stp).to(BF16), (a3 * stp).to(BF16)]
-                if fx.const_expr(kv_fp4_of(c)):
+                if fx.const_expr(kv_rec4_of(c)):
+                    # the V4.1 window record (vLLM's _rope_quant_insert_mxfp8 form): the row's E4M3 bytes, then the
+                    # UE8M0 code a 32 dims, at its slot of the layer's sliding-window cache
+                    wrec = row_addr(c["wkv"], c["wstr"], I32(WBLK_SH), fx.max(kw, I32(0)), D.REC_WIN_V41)
+                    if kw >= 0:
+                        c["stx"](wrec + i64(c8), fx.Vector.from_elements(wds, I32))
+                    if (kw >= 0) & (c8 % 32 == 0):
+                        c["stx"](wrec + i64(KG_WIN_DATA + c8 // 32), code.to(fx.Int8))
+                elif fx.const_expr(kv_rec_of(c)):
+                    pass   # (the record is out: _kv_rec_store)
+                elif fx.const_expr(kv_fp4_of(c)):
                     # FP4 KV: the window ring holds the MXFP8 row itself (rope_quant_window's): E4M3 bytes in the layer's
                     # data plane (row kw: slot * ring_slots + pos % ring_slots), the E8M0 code a 32 dims in its scale plane
                     kr = i64(kw + c["kring_off"])
@@ -761,8 +905,8 @@ def stage_C_pre(c):
     if fx.const_expr(C_EPI8(MT)):   # (c1) the epilogue on 8 waves: wave w tile w // 4, rows 2 (w % 4), + 1 of its 8
         n0_p = (b + _jtile(wv_ // 4) * CTAS) * 16
         fi_p = fx.max((n0_p % HD + l % 16 - (HD - 64)) // 2, I32(0))
-        rcs = [(hx.gload(c["rcos"] + (rp_[i] * 32 + i64(fi_p)) * 2, BF16).to(F32),
-                hx.gload(c["rsin"] + (rp_[i] * 32 + i64(fi_p)) * 2, BF16).to(F32)) for i in range(2)]   # (rope_cs's loads)
+        rcs = [(rope_ld(c, "rcos", rp_[i], fi_p).to(F32),
+                rope_ld(c, "rsin", rp_[i], fi_p).to(F32)) for i in range(2)]   # (rope_cs's loads)
         return preQ, rcs
     mi_p = fx.min(w % 3, I32(MT - 1))
     n0_p = (b + _jtile(w // 3) * CTAS) * 16
@@ -935,19 +1079,30 @@ def _kg_rows(c, t, r0, jj, sm, o, RPC, TR, poll=None):
             tok = fx.min(tok, I32(TR - 1))
         first = hx.gload(c["kmeta"] + i64(tok * KMETA) * 4, I32)
         count = hx.gload(c["kmeta"] + i64(tok * KMETA + 1) * 4, I32)
-        base = hx.gload(c["kmeta"] + i64(tok * KMETA + 3) * 4, I32)
+        if fx.const_expr(kv_rec_of(c)):
+            count = fx.min(count, I32(KG_WIN))
+        else:
+            base = hx.gload(c["kmeta"] + i64(tok * KMETA + 3) * 4, I32)
         nsel = fx.min(fx.max(hx.gload(c["knsel"] + i64(tok) * 4, I32), I32(0)), I32(KG_TOPK))   # index_plan.selected = winners(bound, TOPK)
         kvl = nsel + count
         key = fx.min(jj * KC + t % KC, kvl - 1)
         picked = key < nsel
         selr = _selr(c, tok, key, None if poll is None else (poll & picked))
-        win = base + c["kring_off"] + (first + key - nsel) % KG_RING
-        if fx.const_expr(kv_fp4_of(c)):
+        if fx.const_expr(kv_rec_of(c)):
+            # vLLM's caches: a key is a record of one of two caches, tagged: 2 s a record of the kv source's compressed
+            # cache (the selection's slot), 2 s + 1 one of the layer's sliding-window cache (window position first +
+            # key - n_sel through the block table); a row with no key (kv_len 0) reads window slot 0 (masked)
+            win = win_slot(c, hx.gload(c["kmeta"] + i64(tok * KMETA + 2) * 4, I32), fx.max(first + key - nsel, I32(0)))
+            tag = picked.select(fx.max(selr, I32(0)) * 2, win * 2 + 1)
+            hx.lstore(sm + o["ids"] + t * 4, (kvl > I32(0)).select(tag, I32(1)))
+        elif fx.const_expr(kv_fp4_of(c)):
+            win = base + c["kring_off"] + (first + key - nsel) % KG_RING
             # FP4 KV: a key is a row of one of two sources, tagged (packed_rows' tagged rows): 2 r a main pool row (E2M1),
             # 2 r + 1 a window ring row (MXFP8); a row with no key (kv_len 0) reads ring row 0 (masked)
             tag = picked.select(selr * 2, win * 2 + 1)
             hx.lstore(sm + o["ids"] + t * 4, (kvl > I32(0)).select(tag, I32(1)))
         else:
+            win = base + c["kring_off"] + (first + key - nsel) % KG_RING
             hx.lstore(sm + o["ids"] + t * 4, picked.select(selr, win))
         if t % KC == 0:
             hx.lstore(sm + o["kvl"] + rr * 4, kvl)
@@ -987,12 +1142,42 @@ def _kg_fetch(c, t, sm, o, rr):
     (lanes 16, 17)."""
     w = t // 32
     l = t % 32
+    if fx.const_expr(kv_rec4_of(c)):
+        # vLLM's nvfp4_ds_mla family: a record's bytes are FP4 KV's staged row (data, then scales) -- a V4.1 window
+        # record 33 chunks (lane l chunk l, lane 0 also its 16 scale bytes), an NVFP4 compressed record 18 (lanes 0..17)
+        for it in range(hx.opaque_s(I32(KDQ_IT))):
+            key = w + it * (THREADS // 32)
+            idv = hx.lload(sm + o["ids"] + (rr * KC + key) * 4, I32)
+            slot = sm + o["stg"] + (rr * KC + key) * KG_STG
+            if (idv & I32(1)) != I32(0):
+                wrec = row_addr(c["wkv"], c["wstr"], I32(WBLK_SH), idv >> 1, D.REC_WIN_V41)
+                hx.async_to_lds_b128(wrec + i64(l * 16), slot + l * 16, 0)
+                if l == 0:
+                    hx.async_to_lds_b128(wrec + i64(KG_WIN_DATA), slot + KG_WIN_DATA, 0)
+            if ((idv & I32(1)) == I32(0)) & (l < 18):
+                hx.async_to_lds_b128(row_addr(c["mkv"], c["mstr"], c["msh"], idv >> 1, D.REC_MAIN_FP4) + i64(l * 16),
+                                     slot + l * 16, 0)
+        return
+    if fx.const_expr(kv_rec_of(c)):
+        # vLLM's records: a wave a key (its cache wave-uniform), lane l the record's 16-byte chunk l, lanes 0..3 also
+        # chunks 32..35 and lane 4 its scale bytes -> the LDS slot's bytes REC .. (the 8 past them: the next record's)
+        for it in range(hx.opaque_s(I32(KDQ_IT))):
+            key = w + it * (THREADS // 32)
+            idv = hx.lload(sm + o["ids"] + (rr * KC + key) * 4, I32)
+            isw = (idv & I32(1)) != I32(0)
+            data, scales = rec_addr(isw.select(c["wkv"], c["mkv"]), isw.select(c["wstr"], c["mstr"]),
+                                    isw.select(I32(WBLK_SH), c["msh"]), idv >> 1)
+            slot = sm + o["stg"] + (rr * KC + key) * KG_STG
+            hx.async_to_lds_b128(data + i64(l * 16), slot + l * 16, 0)
+            if l < 5:
+                hx.async_to_lds_b128((l < 4).select(data + i64((32 + l) * 16), scales), slot + (32 + l) * 16, 0)
+        return
     kwd, kws, kmd, kms = c["kwd"], c["kws"], c["kmd"], c["kms"]
     for it in range(hx.opaque_s(I32(KDQ_IT))):   # (a runtime loop: the D code runs cold each layer -- I-cache)
         key = w + it * (THREADS // 32)
         idv = hx.lload(sm + o["ids"] + (rr * KC + key) * 4, I32)
         r = i64(idv >> 1)
-        slot = sm + o["stg"] + (rr * KC + key) * KG_WIN_FP8_BYTES
+        slot = sm + o["stg"] + (rr * KC + key) * KG_STG
         if (idv & I32(1)) != I32(0):
             hx.async_to_lds_b128(kwd + r * KG_WIN_DATA + i64(l * 16), slot + l * 16, 0)
             if l == 0:
@@ -1024,7 +1209,7 @@ def _kg_load(sm, o, rr, key, l):
     """(FP4 KV) a staged key row's bytes for lane l: (tag, data 8 + 8 B, scale dword) -- a window row's 16 bytes at 16 l,
     a main row's 8 at 8 l (the next 8 unused)."""
     idv = hx.lload(sm + o["ids"] + (rr * KC + key) * 4, I32)
-    slot = sm + o["stg"] + (rr * KC + key) * KG_WIN_FP8_BYTES
+    slot = sm + o["stg"] + (rr * KC + key) * KG_STG
     isw = (idv & I32(1)) != I32(0)
     da = slot + isw.select(l * 16, l * 8)
     sa = slot + isw.select(KG_WIN_DATA + (l // 8) * 4, KG_MAIN_DATA + (l // 4) * 4)
@@ -1043,6 +1228,27 @@ def _kg_store(sm, o, rr, key, l, ld, live):
 
 
 @ASTRewriter.transform
+def _kg_store_rec(sm, o, rr, key, l, live):
+    """(kv_rec) one staged record's lane share -> 16 BF16 of LDS k: lanes 0..27 its NoPE dims 16 l .. (E4M3 times the
+    64-block's scale 2^(code - 127), exact in BF16; a code no writer stores, < 16: an unwritten record, zeros), lanes
+    28..31 its 64 RoPE dims, BF16 as stored."""
+    slot = sm + o["stg"] + (rr * KC + key) * KG_STG
+    dst = sm + o["k"] + ((rr * 48 + key) * HP + l * 16) * 2
+    if live & (l < NOPE // 16):
+        d0 = hx.lload(slot + l * 16, I32, 2)
+        d1 = hx.lload(slot + l * 16 + 8, I32, 2)
+        code = (hx.lload(slot + REC + (l // 16) * 4, I32) >> (((l // 4) % 4) * 8)) & I32(255)
+        stp = (code < I32(16)).select(F32(0.0), hx.e8m0_f32(code))
+        for h, d in enumerate((d0, d1)):
+            v = hx.fp8x8_f32((d[0], d[1]))
+            hx.lstore(dst + 16 * h, fx.Vector.from_elements([(v[e] * stp).to(BF16) for e in range(8)], BF16))
+    if live & (l >= NOPE // 16):
+        src = slot + NOPE + (l - NOPE // 16) * 32
+        hx.lstore(dst, hx.lload(src, I32, 4))
+        hx.lstore(dst + 16, hx.lload(src + 16, I32, 4))
+
+
+@ASTRewriter.transform
 def _kg_decode(c, t, sm, o, rr):
     """(FP4 KV) row rr's staged key rows (landed, after a barrier) -> BF16 rows of LDS k, as the BF16 pool's rows land
     there: a wave a key (its format branch wave-uniform), a lane 16 dims, every wave busy. A runtime loop, one key an
@@ -1052,7 +1258,10 @@ def _kg_decode(c, t, sm, o, rr):
     l = t % 32
     for it in range(hx.opaque_s(I32(KDQ_IT))):
         key = w + it * (THREADS // 32)
-        _kg_store(sm, o, rr, key, l, _kg_load(sm, o, rr, key, l), key < I32(KC))
+        if fx.const_expr(kv_rec_of(c) and not kv_rec4_of(c)):
+            _kg_store_rec(sm, o, rr, key, l, key < I32(KC))
+        else:
+            _kg_store(sm, o, rr, key, l, _kg_load(sm, o, rr, key, l), key < I32(KC))
 
 
 @ASTRewriter.transform
@@ -1092,8 +1301,8 @@ def stage_D(c):
             if fx.const_expr(kv_fp4_of(c)):
                 hx.wait_flags(c["kvflag"], (TR + 3) // 4, c["kvtag"], w, l, 8)
                 hx.bar()
-        rcv = hx.gload(c["rcos"] + (rpp * 32 + i64(rf0 + 2 * (t % 8))) * 2, BF16, 2)   # this lane's 2 pairs
-        rsv = hx.gload(c["rsin"] + (rpp * 32 + i64(rf0 + 2 * (t % 8))) * 2, BF16, 2)   # this lane's 2 pairs
+        rcv = rope_ld(c, "rcos", rpp, rf0 + 2 * (t % 8), 2)   # this lane's 2 pairs
+        rsv = rope_ld(c, "rsin", rpp, rf0 + 2 * (t % 8), 2)   # this lane's 2 pairs
         if fx.const_expr(("selown" in c) and ("cflag" in c)):   # (selown) no device handoff before D on an indexer layer: C's q tiles here (long done)
             if poll:
                 hx.wait_flags(c["cflag"], CTAS, c["ctag"], w, l, 8)

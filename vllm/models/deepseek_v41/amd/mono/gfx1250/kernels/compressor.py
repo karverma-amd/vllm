@@ -3,7 +3,8 @@
 # Ported from ROCm/ATOM c7217c23f (pull request 4542): atom/models/deepseek_v41/mono/gfx1250/kernels/compressor.py
 # ruff: noqa
 # fmt: off
-"""The KV / index compressor (Attention._compress_batch) for the whole-layer kernel, layers 2/8/14 (ratio 2) and
+"""The KV / index compressor (Attention._compress_batch; kv_rec builds: vLLM's fused_save_compress_norm,
+_store_v4_record and indexer_k_norm_rope_store over its caches) for the whole-layer kernel, layers 2/8/14 (ratio 2) and
 20 (ratio 1).
 
     stage_cgemm (P1, beside kv / C / iq / iw; every CTA, waves 3..5 = the M tiles): wkv_gate [CW][5120] bf16 (CW = 1024 at
@@ -34,12 +35,21 @@ from flydsl.expr import gpu, range_constexpr
 
 from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import device as hx
 from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import dims as D
-from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels.attention import HID, T, e8m0_of, expf, inv_pow2, kv_fp4_of, rsq
+from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels.attention import (HID, NOPE, T, e8m0_of, expf, inv_pow2, kv_fp4_of,
+                                                                        kv_rec4_of, kv_rec_of, rec_addr, rec_code, rope_ld, row_addr, rsq)
 
 F32, I32, I64, BF16 = fx.Float32, fx.Int32, fx.Int64, fx.BFloat16
 LAT = D.KV_DIM                  # the compressed latent (head dim)
 KEYS = 128                 # the index key
 RING = 7                   # compress_ring_slots
+assert D.ROWS_PER_REQ + 1 <= D.RING
+
+
+def ring_of(c):
+    """(rows a request's compressor ring holds, f32 words a row). The product's: RING rows of LAT, its kv and score
+    fields apart (ckv / cscore). vLLM's state cache (kv_rec builds): D.RING rows of [kv LAT | score LAT], ckv the
+    cache's base and cscore the same rows' score halves (ckv + LAT words), cstate the bytes of a request's block."""
+    return (D.RING, 2 * LAT) if kv_rec_of(c) else (RING, LAT)
 CROW0 = 192    # first CTA of stage_crow (8 rows a CTA)
 CRING0 = 200   # first CTA of stage_cring
 
@@ -201,8 +211,8 @@ def _lane_max(x):
 
 def _rope_pair(c, cpos, i):
     """cos / sin (f32 of the bf16 global table) of rotation pair i at position cpos."""
-    return (hx.gload(c["rcos"] + (i64(cpos) * 32 + i64(i)) * 2, BF16).to(F32),
-            hx.gload(c["rsin"] + (i64(cpos) * 32 + i64(i)) * 2, BF16).to(F32))
+    return (rope_ld(c, "rcos", i64(cpos), i).to(F32),
+            rope_ld(c, "rsin", i64(cpos), i).to(F32))
 
 
 def _projn(c, r1, row, d0, col0, n):
@@ -216,12 +226,12 @@ def _projn(c, r1, row, d0, col0, n):
     return [r1.select(v[e].to(BF16).to(F32), v[e]) for e in range(n)]
 
 
-def fp4_main_lane4(rot):
+def fp4_main_lane4(rot, bf16=True):
     """(FP4 KV) a lane's 4 adjacent dims of a main row (f32, 4 lanes a 16-dim group) -> (on even lanes: the pair's 4
     bytes of E2M1 nibbles, even dim low; the group's E4M3 scale byte): fused_compress "planar_fp4" ==
     quantization.fp4_groups(E4M3_SCALE=True) on the BF16-rounded row -- scale = e4m3(max(amax, 6 * 2^-9) * f32(1 / 6)),
     E2M1(x / scale) with an IEEE divide, the sign bit x's."""
-    x = [rot[e].to(BF16).to(F32) for e in range(4)]
+    x = [rot[e].to(BF16).to(F32) if bf16 else rot[e] for e in range(4)]   # (bf16 False: vLLM's writer quantizes the fp32 row)
     am = fx.max(fx.max(abs(x[0]), abs(x[1])), fx.max(abs(x[2]), abs(x[3])))
     am = fx.max(am, am.shuffle_xor(1, 32))
     am = fx.max(am, am.shuffle_xor(2, 32))
@@ -257,8 +267,9 @@ def crow_pre(c, r1):
     rps = [_rope_pair(c, cpos, fx.max((d0 + e) // 2 - 224, I32(0))) for e in range(0, 4, 2)]
     kwp = hx.gload(c["cknw"] + i64(l * 4) * 2, BF16, 4)
     rps2 = [_rope_pair(c, cpos, fx.max((l * 4 + jj) // 2 - 32, I32(0))) for jj in range(0, 4, 2)]
-    rs = fx.max(posc - 1, I32(0)) % RING
-    rbase = i64(slot) * i64(c["cstate"]) + i64(rs * LAT + d0) * 4
+    rn, rw = ring_of(c)
+    rs = fx.max(posc - 1, I32(0)) % rn
+    rbase = i64(slot) * i64(c["cstate"]) + i64(rs * rw + d0) * 4
     rkv = hx.gload(c["ckv"] + rbase, F32, 4)
     rsc = hx.gload(c["cscore"] + rbase, F32, 4)
     return dict(rag=rag, bat=bat, pos=pos, wl=wl, phys=phys, nw=nw, ape0=ape0, ape1=ape1, rps=rps, kwp=kwp, rps2=rps2,
@@ -325,7 +336,48 @@ def stage_crow(c, r1):
             rot.append(isr.select(nrm[e] * cs - nrm[e + 1] * sn, nrm[e]))
             rot.append(isr.select(nrm[e + 1] * cs + nrm[e] * sn, nrm[e + 1]))
         mrow = i64(phys) * i64(c["cprow"]) + i64(c["cmain"] + ci % c["crpp"])
-        if fx.const_expr(kv_fp4_of(c)):
+        if fx.const_expr(kv_rec4_of(c)):
+            # vLLM's NVFP4 compressed record (_rope_quant_insert_nvfp4_kernel): the bf16 latent rotated in fp32, then
+            # E2M1 with an E4M3 scale a 16 dims (4 lanes) -- scale = e4m3(max(amax, 6 * 2^-9) / 6), E2M1(x / scale) with
+            # an IEEE divide: FP4 KV's main row, its 256 bytes of nibbles and 32 scale bytes adjacent at slot mrow
+            lat4 = [nrm[e].to(BF16).to(F32) for e in range(4)]
+            rot4 = []
+            for e in range_constexpr(0, 4, 2):
+                cs, sn = rps[e // 2]
+                rot4.append(isr.select(lat4[e] * cs - lat4[e + 1] * sn, lat4[e]))
+                rot4.append(isr.select(lat4[e + 1] * cs + lat4[e] * sn, lat4[e + 1]))
+            mword, msbyte = fp4_main_lane4(rot4, bf16=False)
+            mrec = row_addr(c["mkv"], c["mstr"], c["msh"], I32(mrow), D.REC_MAIN_FP4)
+            if live & (w < 4) & (l % 2 == 0):
+                c["stx"](mrec + i64(d0 // 2), mword)
+            if live & (w < 4) & (l % 4 == 0):
+                c["stx"](mrec + i64(256 + d0 // 16), msbyte.to(fx.Int8))
+        elif fx.const_expr(kv_rec_of(c)):
+            # vLLM's compressed cache (_store_v4_record): the bf16 latent's record at slot mrow (block * records a block
+            # + id % records a block: cprow = crpp, cmain 0) -- the 448 NoPE dims as E4M3 with a UE8M0 scale a 64-block
+            # (16 lanes) taken from the unrotated latent, the 64 RoPE dims rotated in fp32 from it, as bf16
+            lat = [nrm[e].to(BF16).to(F32) for e in range(4)]
+            ram = fx.max(fx.max(abs(lat[0]), abs(lat[1])), fx.max(abs(lat[2]), abs(lat[3])))
+            for o_ in range_constexpr(4):
+                ram = fx.max(ram, ram.shuffle_xor(1 << o_, 32))
+            rcode = rec_code(ram)
+            rinv = inv_pow2(rcode)
+            rcl = [fx.min(fx.max(lat[e] * rinv, F32(-448.0)), F32(448.0)) for e in range(4)]
+            rword = hx.cvt_pk_fp8_w(hx.cvt_pk_fp8_w(0, rcl[0], rcl[1], False), rcl[2], rcl[3], True)
+            rrot = []
+            for e in range_constexpr(0, 4, 2):
+                cs, sn = rps[e // 2]
+                rrot.append((lat[e] * cs - lat[e + 1] * sn).to(BF16))
+                rrot.append((lat[e + 1] * cs + lat[e] * sn).to(BF16))
+            rdata, rscales = rec_addr(c["mkv"], c["mstr"], c["msh"], I32(mrow))
+            if live & (w < 4):
+                if isr:
+                    c["stx"](rdata + i64(NOPE + (d0 - NOPE) * 2), fx.Vector.from_elements(rrot, BF16).bitcast(fx.Int64)[0])
+                else:
+                    c["stx"](rdata + i64(d0), rword)
+                if l % 16 == 0:   # the block's scale byte; the eighth is the record's pad byte
+                    c["stx"](rscales + i64(d0 // 64), isr.select(I32(0), rcode).to(fx.Int8))
+        elif fx.const_expr(kv_fp4_of(c)):
             # FP4 KV (fused_compress "planar_fp4"): the BF16 row quantized a 16 dims (4 lanes) at a time --
             # scale = e4m3(max(amax, 6 * 2^-9) / 6), E2M1(x / scale) (an IEEE divide), sign kept; the owner's main
             # source row mrow (page * rows_per_page + id % rows_per_page): 256 B of nibbles (even dim low), then an
@@ -390,6 +442,19 @@ def stage_crow(c, r1):
                     c["stx"](c["cplane"] + flat * 64 + i64((l // 2) * 4), word4)
                 if l == 0:
                     c["stx"](c["cscale"] + flat * 4, sw)
+            elif fx.const_expr(kv_rec_of(c)):
+                # vLLM's indexer K cache (indexer_k_norm_rope_store, ROCm tiles): the key's block at cplane + block *
+                # istr, 16-key x 16-dim value tiles (dims 16 j .. of key p at (p // 16) 2048 + 256 j + 16 (p % 16)),
+                # then the keys' fp32 power-of-two scales (amax floor 1e-4) at 128 crpp + 4 p; index_score reads it
+                kcode = rec_code(_lane_max(a4))
+                kinv = inv_pow2(kcode)
+                kcl = [fx.min(fx.max(kr[jj] * kinv, F32(-448.0)), F32(448.0)) for jj in range(4)]
+                kword = hx.cvt_pk_fp8_w(hx.cvt_pk_fp8_w(0, kcl[0], kcl[1], False), kcl[2], kcl[3], True)
+                koff = row % c["crpp"]
+                kblk = c["cplane"] + i64(phys2) * c["istr"]
+                c["stx"](kblk + i64((koff // 16) * (16 * KEYS) + (l // 4) * 256 + (koff % 16) * 16 + (l % 4) * 4), kword)
+                if l == 0:
+                    c["stx"](kblk + i64(c["crpp"] * KEYS + koff * 4), (kcode << 23).bitcast(F32))   # 2^(code - 127)
             else:
                 am = _lane_max(a4)
                 code = e8m0_of(am)
@@ -446,7 +511,8 @@ def stage_cring(c, r1):
         s = _proj(c, r1, rag, d0, LAT)
         ape = hx.gload(c["cape"] + i64((pos % ratio) * LAT + d0) * 4, F32, 16)
         sc = [r1.select(v[e], s[e]) + ape[e] for e in range(16)]
-        base = i64(slot) * i64(c["cstate"]) + i64((pos % RING) * LAT + d0) * 4
+        rn, rw = ring_of(c)
+        base = i64(slot) * i64(c["cstate"]) + i64((pos % rn) * rw + d0) * 4
         for h in range_constexpr(4):
             c["stx"](c["ckv"] + base + h * 16, fx.Vector.from_elements(v[4 * h:4 * h + 4], F32))
             c["stx"](c["cscore"] + base + h * 16, fx.Vector.from_elements(sc[4 * h:4 * h + 4], F32))

@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 # Ported from ROCm/ATOM c7217c23f (pull request 4542): atom/models/deepseek_v41/mono/gfx1250/kernels/draft_ctx.py
 # ruff: noqa
 # fmt: off
-# Copyright (c) 2026 ATOM Project Contributors
 """The DSpark draft's context KV (models/deepseek_v41/dspark.py write_context_kv / project_context /
 DraftAttention.project_context, unfused path) as whole-step kernel stages, every row of the target step:
 
@@ -28,6 +28,7 @@ from flydsl.expr import gpu, range_constexpr
 from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import device as hx
 from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels import dims as D
 from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels.attention import e8m0_of, inv_pow2, ld_op, q8words, rsq
+from vllm.models.deepseek_v41.amd.mono.gfx1250.kernels.attention import KMETA, NOPE, WBLK_SH, rec_addr, rec_code, row_addr
 
 F32, I32, BF16 = fx.Float32, fx.Int32, fx.BFloat16
 H, NTAP, KVD, ROPE0, NDL = D.HID, 3, D.KV_DIM, 448, D.DRAFT_LAYERS
@@ -153,7 +154,39 @@ def stage_kvrow(c, T):
         qv = [e4m3_round(fx.min(fx.max(ro[i] * inv, F32(-448.0)), F32(448.0))) * sc for i in range(16)]
         kw = hx.gload(c["kvw"] + i64(r) * 4, I32)
         roff = (d == 0).select(c["roff0"], (d == 1).select(c["roff1"], c["roff2"]))
-        if fx.const_expr(c["kvfp4"]):
+        if fx.const_expr(c["kvrec"]):
+            # vLLM's caches: the row's fp8_ds_mla record (attention._kv_rec_store's encoding: a 64-block is 4 lanes
+            # here) at its position's slot of the draft layer's sliding-window cache -- wd its base, roff its block's
+            # bytes, ws its cache group's block table, rbts that table's words a request; a pad row is not written
+            wdp = (d == 0).select(c["wd0"], (d == 1).select(c["wd1"], c["wd2"]))
+            wbt = (d == 0).select(c["ws0"], (d == 1).select(c["ws1"], c["ws2"]))
+            wbts = (d == 0).select(c["rbts0"], (d == 1).select(c["rbts1"], c["rbts2"]))
+            am64 = fx.max(am, am.shuffle_xor(2, 32))
+            rcode = rec_code(am64)
+            w8 = ctx_fp8_lane16(ro, inv_pow2(rcode))
+            pos = I32(hx.gload(c["rpos"] + i64(r) * 8, fx.Int64))
+            live = hx.gload(c["kmeta"] + i64(r * KMETA + 1) * 4, I32) > 0
+            breq = hx.gload(c["kmeta"] + i64(r * KMETA + 2) * 4, I32)
+            blk = hx.gload(wbt + i64(breq * wbts + (pos >> WBLK_SH)) * 4, I32)
+            rslot = (blk << WBLK_SH) + (pos & ((1 << WBLK_SH) - 1))
+            rdata, rscales = rec_addr(wdp, i64(roff), I32(WBLK_SH), rslot)
+            if fx.const_expr(c["kvrec"] == "fp4"):
+                # the V4.1 window record: the row's E4M3 bytes (a 32-group is 2 lanes), then its UE8M0 codes
+                wrec = row_addr(wdp, i64(roff), I32(WBLK_SH), rslot, D.REC_WIN_V41)
+                if live:
+                    hx.gstore(wrec + i64(c0), fx.Vector.from_elements(ctx_fp8_lane16(ro, inv), I32), align=4)
+                if live & (l % 2 == 0):
+                    hx.gstore(wrec + i64(512 + l // 2), e8m0_of(am).to(fx.Int8))
+            elif live:
+                if is_r:
+                    rdst = rdata + i64(NOPE + (c0 - NOPE) * 2)
+                    hx.gstore(rdst, fx.Vector.from_elements([ro[i].to(BF16) for i in range(8)], BF16))
+                    hx.gstore(rdst + i64(16), fx.Vector.from_elements([ro[i].to(BF16) for i in range(8, 16)], BF16))
+                else:
+                    hx.gstore(rdata + i64(c0), fx.Vector.from_elements(w8, I32), align=4)
+                if l % 4 == 0:   # the block's scale byte; the eighth is the record's pad byte
+                    hx.gstore(rscales + i64(c0 // 64), is_r.select(I32(0), rcode).to(fx.Int8))
+        elif fx.const_expr(c["kvfp4"]):
             # FP4 KV: the stage's window ring holds the MXFP8 row itself (quantize_fp8(dequantize=False): the same E4M3
             # values and code): 16 bytes at row kw of its data plane, the code (even lanes) in its scale plane
             wdp = (d == 0).select(c["wd0"], (d == 1).select(c["wd1"], c["wd2"]))
@@ -211,6 +244,24 @@ def draft_meta(c, B, W):
     (i32: window, slot_rows, ring_slots, num_slots, -, -, -, -, then the B requests' slots), kmeta_d (i32 [B W][4]),
     kvw_d (i32 [B W]), rpos_d (i64 [B W]). One thread a draft row (CTA 0)."""
     t = c["t"]
+    if fx.const_expr(c.get("kvrec", False)):
+        # vLLM's caches: the block rows' windows are positions, found through the draft layers' block tables --
+        # kmeta_d [first position, length, the request's block-table row, -], the window max(anchor - WINDOW + 1, 0) ..
+        # anchor + W (vLLM's non-causal DSpark block); a pad request (its verify rows' window length 0) reads and
+        # writes nothing. kvw_d is not used.
+        if t < B * W:
+            q = t // W
+            k = t % W
+            f = hx.gload(c["verdict"] + i64(q) * 4, I32)
+            anchor = hx.gload(c["rpos"] + i64(q * (W + 1) + f) * 8, fx.Int64)
+            live = hx.gload(c["kmeta"] + i64(q * (W + 1) * KMETA + 1) * 4, I32) > 0
+            hx.gstore(c["rpos_d"] + i64(t) * 8, anchor + fx.Int64(1) + fx.Int64(k))
+            first = fx.max(anchor - fx.Int64(D.WINDOW) + fx.Int64(1), fx.Int64(0))
+            hx.gstore(c["kmeta_d"] + i64(t) * 16, I32(first))
+            hx.gstore(c["kmeta_d"] + i64(t) * 16 + i64(4), live.select(I32(anchor + fx.Int64(W) - first + fx.Int64(1)), I32(0)))
+            hx.gstore(c["kmeta_d"] + i64(t) * 16 + i64(8), hx.gload(c["kmeta"] + i64(q * (W + 1) * KMETA + 2) * 4, I32))
+            hx.gstore(c["kmeta_d"] + i64(t) * 16 + i64(12), I32(0))
+        return
     if t < B * W:
         q = t // W
         k = t % W
@@ -386,7 +437,10 @@ def stage_wkv_skb(c, T):
 # ---------------------------------------------------------------- the step tail block (after the target layers)
 CTPTRS = ['aux8', 'auxs', 'mpw', 'mps', 'mnw', 'hpre', 'h8', 'hs', 'wkv0', 'wkv1', 'wkv2', 'wks0', 'wks1', 'wks2',
           'knw0', 'knw1', 'knw2', 'kvp', 'rcos', 'rsin', 'kvw', 'ring', 'roff', 'hpref',
-          'wd0', 'wd1', 'wd2', 'ws0', 'ws1', 'ws2']   # roff: int32 [3] ring row offsets; wd* / ws*: FP4 KV's ring planes (else 0)
+          'wd0', 'wd1', 'wd2', 'ws0', 'ws1', 'ws2', 'rpos', 'kmeta']   # roff: int32 [3] ring row offsets; wd* / ws*: FP4 KV's ring planes (else 0)
+# kv_rec builds (vLLM's caches): wd* the draft layers' sliding-window caches, ws* their cache groups' block tables, roff
+# int32 [6]: a cache block's bytes a layer, then a block table's words a request a layer; rpos / kmeta: the target rows'
+# positions and windows (attention.KMETA)
 
 
 def ctptr(tab, name):
@@ -533,7 +587,14 @@ def stage_wkv_nc(c, T, nc):
             _ntile_splitk(c, c["h8"], c["hs"], H, wk, wks, (task % (KVD // 16)) * 16, T, c["kvp"], KVD, d * T)
 
 
-def ctx_split(tab, t, b, T, cnt, e0, nc, kv_fp4=False, recv=None, rank=None, tag=None):
+def _ctx_formats(c, ro, kv_fp4, kv_rec):
+    """The context's KV format flags and, for vLLM's caches, the block tables' words a request (roff [3..5])."""
+    c.update(kvfp4=kv_fp4, kvrec=kv_rec)
+    if kv_rec:
+        c.update(rbts0=hx.gload(ro + i64(12), I32), rbts1=hx.gload(ro + i64(16), I32), rbts2=hx.gload(ro + i64(20), I32))
+
+
+def ctx_split(tab, t, b, T, cnt, e0, nc, kv_fp4=False, recv=None, rank=None, tag=None, kv_rec=False):
     """The draft context KV on CTAs e0 .. e0 + nc - 1 alone (while the others sample: tail.target): main_proj -> main_norm
     -> 3 x wkv -> kv_norm / RoPE / QAT -> ring, the stages separated by nc-CTA handoffs on cnt, cnt + 4, cnt + 8 (zeroed
     a step). The CTAs' virtual ids b - e0 take ctx_tail's roles (hnorm: a row a CTA; kvrow: a wave a (layer, row)).
@@ -542,7 +603,8 @@ def ctx_split(tab, t, b, T, cnt, e0, nc, kv_fp4=False, recv=None, rank=None, tag
     c = {k: ctptr(tab, k) for k in CTPTRS if k != 'roff'}
     ro = ctptr(tab, 'roff')
     c.update(t=t, b=b - e0, w=t // 32, l=t % 32, sm=hx.lds_base(), roff0=hx.gload(ro, I32), roff1=hx.gload(ro + i64(4), I32),
-             roff2=hx.gload(ro + i64(8), I32), kvfp4=kv_fp4)
+             roff2=hx.gload(ro + i64(8), I32))
+    _ctx_formats(c, ro, kv_fp4, kv_rec)
     if recv is not None:
         assert T <= CX_TMAX
         c.update(recv=recv, rank=rank, rmine=recv[rank], cxtag=tag)
@@ -558,13 +620,14 @@ def ctx_split(tab, t, b, T, cnt, e0, nc, kv_fp4=False, recv=None, rank=None, tag
     stage_kvrow(c, T)
 
 
-def ctx_tail(tab, t, b, T, cnt, handoff, hdev=False, kv_fp4=False):
+def ctx_tail(tab, t, b, T, cnt, handoff, hdev=False, kv_fp4=False, kv_rec=False):
     """main_proj -> main_norm -> 3 x wkv -> kv_norm / RoPE / QAT -> ring (aux8 / auxs written by stage_tap1 in the target
     loop). cnt: 3 zeroed handoff counters (16 B apart)."""
     c = {k: ctptr(tab, k) for k in CTPTRS if k != 'roff'}
     ro = ctptr(tab, 'roff')
     c.update(t=t, b=b, w=t // 32, l=t % 32, sm=hx.lds_base(), roff0=hx.gload(ro, I32), roff1=hx.gload(ro + i64(4), I32),
-             roff2=hx.gload(ro + i64(8), I32), kvfp4=kv_fp4)
+             roff2=hx.gload(ro + i64(8), I32))
+    _ctx_formats(c, ro, kv_fp4, kv_rec)
     stage_proj_skb(c, T)   # split-K GEMV tiles, a weight operand shared by all row tiles
     handoff(cnt, t, hdev)
     stage_hnorm(c, T)
