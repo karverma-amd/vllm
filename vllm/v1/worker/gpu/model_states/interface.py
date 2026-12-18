@@ -304,6 +304,13 @@ class ModelState(ABC):
         states, as the runner would."""
         return False
 
+    def step_holds_output(self, input_batch: InputBatch) -> bool:
+        """Whether this step's output waits for all of the step's GPU work,
+        the speculator's proposal included, instead of overlapping with it.
+        For a model whose next step queues behind that proposal anyway: the
+        tokens then reach the client as the next step starts."""
+        return False
+
     def step_draft_tokens(self, input_batch: InputBatch) -> torch.Tensor | None:
         """The next step's draft tokens `[num_reqs, num_speculative_steps]`
         (contiguous) when the model drew them itself while it served

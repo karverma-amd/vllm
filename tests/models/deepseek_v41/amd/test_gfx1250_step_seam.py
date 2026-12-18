@@ -104,6 +104,20 @@ def test_any_other_batch_keeps_the_regular_path(changes):
     assert s.takes(batch())
 
 
+def test_a_regular_steps_output_is_held_for_its_drafts_only_when_asked(monkeypatch):
+    s = seam()
+    regular, mine = batch(has_prefill=True), batch()
+    assert not s.holds_output(regular)  # off by default
+    monkeypatch.setenv(S.HOLD_OUTPUT_ENV, "1")
+    s = seam()
+    assert s.holds_output(regular)
+    assert s.takes(mine)
+    s.served = mine  # the kernel served it: its own drafts, nothing to wait for
+    assert not s.holds_output(mine)
+    s.served, s.off = None, "a cache the kernel cannot address"
+    assert not s.holds_output(regular)  # the regular path serves decode: the overlap is its own
+
+
 def test_the_decode_steps_left_to_the_regular_path_are_counted():
     """Prefill batches are the regular path's by design; a decode batch there
     is what costs latency, so those are counted apart (and logged)."""
