@@ -776,6 +776,8 @@ class StepRunner:
         if rows != len(req_ids) * ROWS_PER_REQ or rows != ROWS_PER_REQ:
             raise MonoUnsupported(f"{rows} rows for {len(req_ids)} requests")
         self.launch_draft()  # a previous step's draft no proposal issued: before this target, in stream order
+        # the sampling words: computed while the previous target launch still runs, published after it
+        self.sampling.stage(req_ids, temperatures, top_ps, seeds, draft_temperatures=draft_temperatures)
         t_arrive = time.perf_counter() if self._gap else 0.0
         self.verify_ready.synchronize()  # the pinned sampling rows the previous launch read are free
         t_wake = time.perf_counter() if self._gap else 0.0
@@ -784,7 +786,7 @@ class StepRunner:
         if timed:
             torch.cuda.synchronize()
             t_issue = time.perf_counter()
-        self.sampling.fill(req_ids, temperatures, top_ps, seeds, draft_temperatures=draft_temperatures)
+        self.sampling.publish()
         t_fill = time.perf_counter() if self._gap else 0.0
         self.tables.bind_step(window_tables, compressed_tables)
         if not self._state_prep:

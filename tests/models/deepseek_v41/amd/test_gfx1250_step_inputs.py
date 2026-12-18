@@ -176,3 +176,21 @@ def test_the_drafts_take_their_own_temperature():
     assert (sp[:ROWS, 4] == 1.0).all() and ints[:ROWS, 3].all()
     with pytest.raises(I.MonoUnsupported, match="greedy drafts"):
         rows.fill(["a"], [0.8], [0.9], draft_temperatures=[0.0])
+
+
+def test_the_sampling_words_are_staged_before_they_are_published():
+    """`stage` computes a step's words and leaves the pinned buffer the
+    previous launch may still read; `publish` writes them."""
+    rows = I.SamplingRows()
+    rows.fill(["a"], [0.5], [0.9])
+    before = rows.pinned.clone()
+    rows.stage(["a"], [0.25], [0.8])
+    assert torch.equal(rows.pinned, before)
+    rows.publish()
+    assert not torch.equal(rows.pinned, before)
+    assert float(rows.pinned[0, 0]) == 4.0 and abs(float(rows.pinned[0, 1]) - 0.8) < 1e-6
+    # the same words as one `fill` of the same step
+    other = I.SamplingRows()
+    other.fill(["a"], [0.5], [0.9])
+    other.fill(["a"], [0.25], [0.8])
+    assert torch.equal(other.pinned, rows.pinned)
