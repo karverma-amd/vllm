@@ -199,7 +199,19 @@ class SamplingRows:
         self.pinned = torch.empty(SP_ROWS, 8, dtype=torch.float32, pin_memory=torch.cuda.is_available())
 
     def fill(self, req_ids, temperatures, top_ps, seeds=None, out_slot: int = 0, draft_temperatures=None) -> None:
-        """Stages the words of this step's requests (in batch order).
+        """`stage`, then `publish`."""
+        self.stage(req_ids, temperatures, top_ps, seeds, out_slot, draft_temperatures)
+        self.publish()
+
+    def publish(self) -> None:
+        """The staged words into the pinned buffer the preparation launch
+        reads: once the previous launch that read it is done."""
+        self.pinned.numpy()[:] = self._staged
+
+    def stage(self, req_ids, temperatures, top_ps, seeds=None, out_slot: int = 0, draft_temperatures=None) -> None:
+        """Computes the words of this step's requests (in batch order): host
+        arithmetic only (~0.05 ms), so the runner does it while the previous
+        target launch still runs and `publish`es them after it.
         `seeds[i]`: the request's own seed, None for the step counter's.
         `draft_temperatures`: the temperature each request's drafts are
         sampled at (vLLM's `draft_temperature_scale` times its own; None: its
@@ -250,7 +262,7 @@ class SamplingRows:
             ints[bonus, 5] = SIM_MAGIC
             ints[bonus, 6] = self.forced[0]
             sp[bonus, 7] = np.float32(self.forced[1])
-        self.pinned.numpy()[:] = sp
+        self._staged = sp
         self._next = {r: i for i, r in enumerate(req_ids)}
 
     def launched(self) -> None:

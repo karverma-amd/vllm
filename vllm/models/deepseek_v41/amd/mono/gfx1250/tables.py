@@ -561,8 +561,18 @@ class StepTables:
         source's compressed cache group's (int32 `[requests, blocks]`).
         Refills the device tables when an address or stride changed; returns
         whether it did."""
-        wins = [table_view(t, f"layer {Ly} window block table") for Ly, t in enumerate(window_tables)]
-        mains = {i: table_view(compressed_tables[i], f"layer {i} compressed block table") for i in self.owners}
+        # (a cache group's table serves many layers: its address and stride are read once, not once a layer -- 43 reads a
+        # step were ~0.03 ms of the host's time between two target launches)
+        views: dict = {}
+
+        def view(t, layer, what):
+            v = views.get(id(t))
+            if v is None:
+                v = views[id(t)] = table_view(t, f"layer {layer} {what} block table")
+            return v
+
+        wins = [view(t, Ly, "window") for Ly, t in enumerate(window_tables)]
+        mains = {i: view(compressed_tables[i], i, "compressed") for i in self.owners}
         key = (tuple(wins), tuple(sorted(mains.items())))
         if key == self._tables_key:
             return False
