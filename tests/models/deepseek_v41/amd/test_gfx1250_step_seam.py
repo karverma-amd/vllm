@@ -104,6 +104,18 @@ def test_any_other_batch_keeps_the_regular_path(changes):
     assert s.takes(batch())
 
 
+def test_the_decode_steps_left_to_the_regular_path_are_counted():
+    """Prefill batches are the regular path's by design; a decode batch there
+    is what costs latency, so those are counted apart (and logged)."""
+    s = seam()
+    assert not s.takes(batch(has_prefill=True))
+    assert (s.fallbacks, s.regular_decode) == (1, 0)
+    for n in range(1, 4):
+        assert not s.takes(batch(num_draft_tokens_np=None))
+        assert (s.fallbacks, s.regular_decode) == (1 + n, n)
+    assert s.takes(batch()) and s.regular_decode == 3
+
+
 def test_masked_token_ids_and_a_refused_runner_serve_nothing():
     assert not seam(masked_token_ids=[3]).takes(batch())
     s = seam()
