@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Sparse attention indexer layers on aiter's paged MXFP4 kernels, for ROCm.
+"""Sparse attention indexer layers on an MXFP4 indexer K cache, for ROCm.
 
 With `indexer_kv_dtype="mxfp4"` on gfx950, the model writes the indexer K
 cache in the order aiter's MQA-logits kernel reads (see
 `rocm_paged_mxfp4_cache_layout`), and the kernel scores the cache in place.
 Requires `RocmMxfp4IndexerMetadataBuilder` metadata.
+
+On gfx1250 the cache keeps aiter's natural order and
+`RocmNaturalMxfp4SparseAttnIndexer` scores it with vLLM's FP8 indexer op.
 """
 
 import torch
@@ -13,6 +16,7 @@ from torch import nn
 
 from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
+from vllm.v1.attention.ops.rocm_aiter_mla_sparse import INDEXER_K_LAYOUT_MXFP4
 from vllm.v1.attention.ops.rocm_paged_mxfp4_indexer import (
     rocm_mxfp4_sparse_attn_indexer,
     rocm_mxfp4_sparse_mqa_indexer,
@@ -57,6 +61,19 @@ class RocmSparseAttnIndexer(SparseAttnIndexer):
             candidate_write=self.candidate_write,
             skip_decode=self.skip_decode,
         )
+
+
+class RocmNaturalMxfp4SparseAttnIndexer(SparseAttnIndexer):
+    """`SparseAttnIndexer` over the natural MXFP4 cache of gfx1250
+    (`rocm_mxfp4_indexer_layout`): vLLM's ROCm indexer op with its FP8 queries
+    and scorers, which read the keys through the op's MXFP4 conversions
+    (`INDEXER_K_LAYOUT_MXFP4`)."""
+
+    def __init__(self, *args, **kwargs):
+        # Only the cache is MXFP4: the layer takes an FP8 Q, as for an FP8 cache.
+        kwargs["use_fp4_cache"] = False
+        kwargs["cache_layout"] = INDEXER_K_LAYOUT_MXFP4
+        super().__init__(*args, **kwargs)
 
 
 class RocmSparseMQAIndexer(nn.Module):

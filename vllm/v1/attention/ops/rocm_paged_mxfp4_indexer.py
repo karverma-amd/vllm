@@ -174,6 +174,34 @@ def rocm_mxfp4_indexer_k_store(
     )
 
 
+def rocm_natural_mxfp4_indexer_k_store(
+    k_pre: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    rms_norm_weight: torch.Tensor,
+    rms_norm_eps: float,
+    k_cache: torch.Tensor,
+    kv_slot_mapping: torch.Tensor,
+    compress_ratio: int,
+) -> None:
+    """`indexer_k_norm_rope_store` for the natural MXFP4 cache (gfx1250):
+    aiter's cache op without a shuffle, so a page holds its keys' 64 value
+    bytes in key order, then their four E8M0 scales each. The readers are
+    `rocm_aiter_mla_sparse`'s MXFP4 conversions and the gfx1250 step kernel."""
+    k_norm_rope_mxfp4_cache, _ = _aiter_indexer_cache_ops()
+    k_norm_rope_mxfp4_cache(
+        k_pre,
+        positions,
+        cos_sin_cache,
+        rms_norm_weight,
+        rms_norm_eps,
+        k_cache,
+        kv_slot_mapping,
+        compress_ratio,
+        shuffle=None,
+    )
+
+
 def rocm_mxfp4_indexer_q_quant(
     positions: torch.Tensor,
     index_q: torch.Tensor,
