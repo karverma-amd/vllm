@@ -40,9 +40,11 @@ ARCH = "gfx1250"
 KV_CACHE_DTYPES = ("auto", "fp8", "fp8_ds_mla", "nvfp4_ds_mla")
 """`--kv-cache-dtype` values the step is built for: those that resolve to the
 `fp8_ds_mla` record on ROCm, and the `nvfp4_ds_mla` family."""
-INDEXER_KV_DTYPES = (None, "auto", "fp8")
-"""Indexer cache dtypes that are FP8 rows on gfx1250 ("auto" resolves to them;
-the binding checks the cache's 132-byte rows)."""
+INDEXER_KV_DTYPES = (None, "auto", "fp8", "mxfp4")
+"""Indexer cache dtypes the step is built for: FP8 rows ("auto" resolves to
+them; 132-byte rows) and, with "mxfp4", MXFP4 keys in aiter's natural order
+(68-byte rows), which the `index_fp4` build scores. The binding checks the
+cache's rows (`tables.index_keys_fp4`)."""
 MOE_BACKEND = "aiter_flydsl_mxfp4_bf16"
 """AITER's FlyDSL MXFP4 experts: gate/up-interleaved, shuffled w13, the layout
 the step reads in place."""
@@ -202,7 +204,7 @@ def config_refusal(vllm_config: Any, text_config: Any) -> str | None:
         (
             attention.indexer_kv_dtype in INDEXER_KV_DTYPES,
             f"indexer cache dtype {attention.indexer_kv_dtype} (the step reads FP8 "
-            "index rows)",
+            "or MXFP4 index rows)",
         ),
         (
             not attention.indexer_sparse_logits,

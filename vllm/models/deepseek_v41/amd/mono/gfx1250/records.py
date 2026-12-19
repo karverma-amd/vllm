@@ -19,6 +19,8 @@ decodes what a step wrote.
   dims, the even dim in a byte's low nibble, then an e4m3 scale a 16 dims).
 - The FP8 indexer K cache (`[blocks, keys, 132]` uint8): a block's keys as
   16-key x 16-dim value tiles, then an fp32 power-of-two scale a key.
+- The MXFP4 indexer K cache (`[blocks, keys, 68]` uint8, `index_fp4` builds):
+  a block's keys' 64 E2M1 bytes in key order, then 4 UE8M0 codes a key.
 - The compressor state cache (`[blocks, RING, 1024]` fp32): a request's ring,
   row `position % RING` holding that position's raw kv and score.
 """
@@ -224,3 +226,59 @@ def decode_main_fp4(record: np.ndarray) -> np.ndarray:
     values = np.stack([e2m1_decode(packed & 0xF), e2m1_decode(packed >> 4)], axis=1)
     scale = e4m3_decode(record[256:MAIN_FP4], np.full(32, 127))
     return (values.reshape(32, 16) * scale[:, None]).reshape(512).astype(_f32)
+
+
+# ---- the MXFP4 indexer K cache (index_fp4 builds) ----------------------------
+# vLLM's MXFP4 indexer K cache on gfx1250 (`[blocks, keys, 68]` uint8, aiter's
+# natural order, `rocm_natural_mxfp4_indexer_k_store`): a block's keys' 64
+# value bytes in key order, then their 4 UE8M0 codes each. A key's 128 dims are
+# E2M1 (dims 2 b and 2 b + 1 in value byte b, the even dim the low nibble),
+# scaled a 32-dim group by a UE8M0 code (code j: dims 32 j .. 32 j + 31). The
+# step reads and writes it in place (`kernels/index_score.fp4_row`,
+# `kernels/compressor`).
+INDEX_FP4_PAYLOAD = INDEX_DIM // 2  # 64 bytes: 128 E2M1 nibbles, two a byte
+INDEX_FP4_SCALE = INDEX_DIM // 32  # 4 UE8M0 codes, one a 32-dim group
+INDEX_FP4_ROW_BYTES = INDEX_FP4_PAYLOAD + INDEX_FP4_SCALE
+FP4_MIN_AMAX = _f32(6.0) * _f32(2.0) ** _f32(-126)  # `device.FP4_MIN_AMAX`
+
+
+def index_fp4_offsets(slot: int, keys: int) -> tuple[int, int, int]:
+    """`(block, value offset, codes offset)` of key `slot` of an MXFP4 indexer
+    K cache whose blocks hold `keys` keys: byte offsets from the block's start
+    of the key's 64 value bytes and of its 4 codes."""
+    off = slot % keys
+    return slot // keys, off * INDEX_FP4_PAYLOAD, keys * INDEX_FP4_PAYLOAD + off * INDEX_FP4_SCALE
+
+
+def mxfp4_code(amax: np.ndarray) -> np.ndarray:
+    """The UE8M0 code of a 32-wide group of largest magnitude `amax`: the biased
+    exponent of the smallest power of two >= max(amax, 6 * 2^-126) / 6, by the
+    kernel's integer steps (`device.mxfp4_code`)."""
+    r = (np.maximum(np.asarray(amax, _f32), FP4_MIN_AMAX) * _f32(1.0 / 6.0)).astype(_f32)
+    bits = r.view(np.int32)
+    return ((bits + np.int32(0x7FFFFF)) >> 23).astype(np.int32)
+
+
+def encode_index_fp4(key: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """`(values [64] uint8, codes [4] uint8)` of an index key `[128]` fp32: a
+    32-dim group's UE8M0 code, then E2M1 of its dims times `2^(127 - code)`
+    (`device.mxfp4_code` / `mxfp4_mul`, `fp4_lane4`; aiter's
+    `k_norm_rope_mxfp4_cache` writes the same bytes)."""
+    blocks = np.asarray(key, dtype=_f32).reshape(INDEX_FP4_SCALE, 32)
+    codes = mxfp4_code(np.abs(blocks).max(axis=1))
+    mul = ((np.int32(254) - codes).astype(np.uint32) << np.uint32(23)).view(_f32)
+    nib = e2m1_encode((blocks * mul[:, None]).astype(_f32).reshape(INDEX_DIM))
+    nib = nib.reshape(INDEX_FP4_PAYLOAD, 2)
+    return (nib[:, 0] | (nib[:, 1] << 4)).astype(np.uint8), codes.astype(np.uint8)
+
+
+def decode_index_fp4(payload: np.ndarray, scale: np.ndarray) -> np.ndarray:
+    """The 128 dims of an index key as fp32: each E2M1 nibble times `2^(code - 127)`
+    of its 32-dim group."""
+    payload = np.asarray(payload, dtype=np.uint8)
+    nib = np.empty(INDEX_DIM, dtype=np.uint8)
+    nib[0::2] = payload & 0xF
+    nib[1::2] = payload >> 4
+    values = e2m1_decode(nib).reshape(INDEX_FP4_SCALE, 32)
+    mul = (np.asarray(scale, np.uint8).astype(np.uint32) << np.uint32(23)).view(_f32)
+    return (values * mul[:, None]).reshape(INDEX_DIM).astype(_f32)

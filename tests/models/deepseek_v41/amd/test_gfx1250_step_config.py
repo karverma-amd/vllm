@@ -104,6 +104,14 @@ def test_real_verification_forces_nothing():
     assert C.forced_acceptance(None) is None
 
 
+@pytest.mark.parametrize("dtype", [None, "auto", "fp8", "mxfp4"])
+def test_both_indexer_key_formats_are_served(dtype):
+    """FP8 rows, or with "mxfp4" the MXFP4 keys the `index_fp4` build scores."""
+    cfg = vllm_config()
+    cfg.attention_config.indexer_kv_dtype = dtype
+    assert C.config_refusal(cfg, text_config()) is None
+
+
 @pytest.mark.parametrize(
     "path, value, why",
     [
@@ -115,7 +123,7 @@ def test_real_verification_forces_nothing():
         ("parallel_config.enable_batch_sharded_sampling", True, "batch-sharded"),
         ("cache_config.cache_dtype", "fp8_e4m3", "KV cache dtype fp8_e4m3"),
         ("cache_config.cache_dtype", "bfloat16", "KV cache dtype bfloat16"),
-        ("attention_config.indexer_kv_dtype", "mxfp4", "indexer cache dtype mxfp4"),
+        ("attention_config.indexer_kv_dtype", "bf16", "indexer cache dtype bf16"),
         ("attention_config.indexer_sparse_logits", True, "indexer_sparse_logits"),
         ("kernel_config.moe_backend", "aiter_triton_mxfp4_mxfp4", "MoE backend"),
         ("speculative_config", None, "speculative method None"),

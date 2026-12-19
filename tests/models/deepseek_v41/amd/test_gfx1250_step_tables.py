@@ -37,8 +37,11 @@ def cache(records, record):
     return NS(kv_cache=torch.zeros(BLOCKS, records, record, dtype=torch.uint8))
 
 
-def model(kv_rec="fp4", main_records=64):
-    index = {s: NS(k_cache=cache(main_records, TB.INDEX_RECORD)) for s in KV_SOURCES}
+def model(kv_rec="fp4", main_records=64, index_fp4=False):
+    record = TB.INDEX_RECORD_FP4 if index_fp4 else TB.INDEX_RECORD
+    index = {s: NS(k_cache=cache(main_records, record)) for s in KV_SOURCES}
+    for source in index.values():
+        source.k_cache.rocm_natural_mxfp4 = index_fp4
     layers = []
     for i in range(NL + NDR):
         target = i < NL
@@ -103,9 +106,9 @@ def scratch():
     return {k: small(ES.NSLOT * ES.LW * 8 if k == "englook" else 64) for k in names}
 
 
-def tables(target, draft, kv_rec="fp4"):
+def tables(target, draft, kv_rec="fp4", index_fp4=False):
     return TB.StepTables(K, target, NS(), draft, CONFIG, scratch(), [0x1000 * (r + 1) for r in range(D.TP)],
-                         0, None, kv_rec, "flydsl", 0)
+                         0, None, kv_rec, "flydsl", 0, index_fp4=index_fp4)
 
 
 def block_tables(words=8):
@@ -167,6 +170,28 @@ def test_the_rows_address_vllm_caches(stub_weights, kv_rec):
     for entry, block in ((TB.ENTRY_TARGET, 0), (TB.ENTRY_DRAFT, NL)):
         assert row(t, entry)["wkv"] == row(t, block)["wkv"]
         assert row(t, entry)["lflags"] == 0
+
+
+def test_an_mxfp4_indexer_cache_is_bound_for_an_index_fp4_build(stub_weights):
+    """`indexer_kv_dtype="mxfp4"` on gfx1250: 68-byte keys in aiter's natural
+    order. The rows carry the same block geometry as for the FP8 tiles (the
+    kernel's `fp4_row` addresses a key from `iplane`, `istr` and `msh`)."""
+    target, draft = model("fp8", index_fp4=True)
+    assert TB.index_keys_fp4(target) and not TB.index_keys_fp4(model("fp8")[0])
+    t = tables(target, draft, "fp8", index_fp4=True)
+    r2, a2 = row(t, 2), target.layers[2].attn
+    assert r2["iplane"] == r2["cplane"] == a2.indexer.k_cache.kv_cache.data_ptr()
+    assert (r2["istr"], r2["irpp"], r2["cprow"], r2["crpp"]) == (64 * TB.INDEX_RECORD_FP4, 64, 64, 64)
+    assert r2["iscale"] == 0 and r2["msh"] == 6  # no separate scale plane: the codes follow a block's rows
+    assert TB.INDEX_RECORD_FP4 == 68
+    # a build and a cache of two formats are refused, either way round
+    with pytest.raises(TB.MonoUnsupported, match="132-byte records"):
+        tables(target, draft, "fp8")
+    with pytest.raises(TB.MonoUnsupported, match="68-byte records"):
+        tables(*model("fp8"), "fp8", index_fp4=True)
+    target.layers[8].attn.indexer.k_cache.rocm_natural_mxfp4 = False
+    with pytest.raises(TB.MonoUnsupported, match="two formats"):
+        TB.index_keys_fp4(target)
 
 
 def test_a_step_binds_its_block_tables_once(stub_weights):

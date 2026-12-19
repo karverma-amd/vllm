@@ -100,15 +100,29 @@ def fp8_key(c, flat, l):
     return fx.Vector.from_elements([kp[cc][e] for cc in range(4) for e in range(4)], I32), ks
 
 
+def fp4_row(c, flat):
+    """(plain python) FP4 key row flat: the address of its 64 value bytes and of its 4 E8M0 codes. The product's
+    natural plane: the rows at iplane + 64 flat, the codes at iscale + 4 flat. vLLM's MXFP4 indexer K cache (kv_rec
+    builds; aiter's natural order, rocm_natural_mxfp4_indexer_k_store): flat = block * rpp + p, a block of
+    rpp = 1 << msh keys at iplane + block * istr, its keys' rows first (at 64 p), then their codes (at 64 rpp + 4 p)."""
+    if kv_rec_of(c):
+        f = I32(flat)
+        sh = c["msh"]
+        off = f & ((I32(1) << sh) - 1)
+        kbase = c["iplane"] + i64(f >> sh) * c["istr"]
+        return kbase + i64(off * 64), kbase + i64((I32(64) << sh) + off * 4)
+    return c["iplane"] + flat * 64, c["iscale"] + flat * 4
+
+
 def fp4_key(c, flat, l):
     """FP4 natural plane: key row flat's B operand (lane l: K blocks l // 16 and l // 16 + 2, 16 B each) and its
     4 E8M0 codes (one dword)."""
-    row = c["iplane"] + flat * 64
+    row, codes = fp4_row(c, flat)
     k0 = hx.gload(row + i64((l // 16) * 16), I32, 4)
     k1 = hx.gload(row + i64(32 + (l // 16) * 16), I32, 4)
     z = I32(0)
     kv = fx.Vector.from_elements([k0[e] for e in range(4)] + [k1[e] for e in range(4)] + [z] * 8, I32)
-    return kv, hx.gload(c["iscale"] + flat * 4, I32)
+    return kv, hx.gload(codes, I32)
 
 
 def fp4_score(sm, k, l, kv, ksc, rel_q=None, qb=None):
@@ -248,9 +262,9 @@ def rx_prefill(c):
 def _tqa_key(c, flat, l):
     """(tqany) fp4_key's loads, unpacked: key row flat's two 16-B halves (lane l: K blocks l // 16, l // 16 + 2) and its
     E8M0 code dword (the loop carries these 9 VGPRs, not the 16-lane operand with its 8 zeros)."""
-    row = c["iplane"] + flat * 64
+    row, codes = fp4_row(c, flat)
     return (hx.gload(row + i64((l // 16) * 16), I32, 4), hx.gload(row + i64(32 + (l // 16) * 16), I32, 4),
-            hx.gload(c["iscale"] + flat * 4, I32))
+            hx.gload(codes, I32))
 
 
 def _tqa_score_pipe(sm, k, l, kh, nxt):
