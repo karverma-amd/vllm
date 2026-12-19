@@ -60,8 +60,11 @@ from vllm.v1.kv_cache_interface import (
 logger = init_logger(__name__)
 
 # The DSA indexer K cache is always quantized; "auto" means fp8 (V3.2 layout)
-# and mxfp4 is the opt-in Blackwell and gfx950 path.
+# and mxfp4 is the opt-in Blackwell, gfx950 and gfx1250 path.
 DSA_INDEXER_KV_DTYPES = ("fp8", "mxfp4")
+# How a ROCm MXFP4 indexer K cache orders a page (`rocm_mxfp4_indexer_layout`).
+ROCM_MXFP4_PRESHUFFLED = "preshuffled"
+ROCM_MXFP4_NATURAL = "natural"
 
 
 def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
@@ -83,17 +86,21 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
         # accepts physical page strides; its decode scorer reads the merged
         # index cache in place.
         model_config = vllm_config.model_config
-        if model_config is None or model_config.hf_config.model_type not in (
-            "deepseek_v4",
-            "deepseek_v41",
-        ):
+        model_type = (
+            None if model_config is None else model_config.hf_config.model_type
+        )
+        if model_type not in ("deepseek_v4", "deepseek_v41"):
             raise ValueError(
                 "indexer_kv_dtype='mxfp4' on ROCm is only supported for "
                 "DeepSeek-V4 and DeepSeek-V4.1."
             )
-        if get_cdna_version() != 4:
+        cdna = get_cdna_version()
+        # MI455X keeps DeepSeek-V4.1's keys in aiter's natural order
+        # (`rocm_mxfp4_indexer_layout`); its V4 layers have no reader for it.
+        if cdna != 4 and not (cdna == 5 and model_type == "deepseek_v41"):
             raise ValueError(
-                "indexer_kv_dtype='mxfp4' on ROCm requires CDNA4 (MI350X/MI355X)."
+                "indexer_kv_dtype='mxfp4' on ROCm requires CDNA4 (MI350X/MI355X), "
+                "or MI455X with DeepSeek-V4.1."
             )
         if not rocm_aiter_ops.is_enabled():
             raise ValueError(
@@ -110,6 +117,25 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
             "earlier architectures are not supported."
         )
     return use_fp4
+
+
+def rocm_mxfp4_indexer_layout(vllm_config: VllmConfig) -> str | None:
+    """The page order of a ROCm MXFP4 indexer K cache, or None without one.
+
+    `ROCM_MXFP4_PRESHUFFLED` (gfx950): aiter's paged MXFP4 kernels write the
+    cache in the order their MQA-logits kernel reads and score it in place.
+
+    `ROCM_MXFP4_NATURAL` (gfx1250): a page holds its keys' 64 value bytes in
+    key order, then their four E8M0 scales each. aiter has no paged MXFP4
+    scorer for it there, so vLLM's FP8 scorers read the keys through an exact
+    conversion (`rocm_aiter_mla_sparse`), and the gfx1250 step kernel of
+    `--monokernel` scores them as they are.
+    """
+    if not current_platform.is_rocm() or not dsa_indexer_uses_fp4(vllm_config):
+        return None
+    from vllm.platforms.rocm import get_cdna_version
+
+    return ROCM_MXFP4_NATURAL if get_cdna_version() == 5 else ROCM_MXFP4_PRESHUFFLED
 
 
 class PrepareUniformDecodeKernel(

@@ -81,9 +81,12 @@ from vllm.utils.multi_stream_utils import (
 )
 from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata
 from vllm.v1.attention.backends.mla.indexer import (
+    ROCM_MXFP4_NATURAL,
+    ROCM_MXFP4_PRESHUFFLED,
     DeepseekV41IndexerBackend,
     dsa_indexer_uses_fp4,
     get_max_prefill_buffer_size,
+    rocm_mxfp4_indexer_layout,
 )
 from vllm.v1.attention.backends.mla.sparse_indexer import (
     DeepseekV41SparseIndexerBackend,
@@ -1362,10 +1365,12 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
         vllm_config = get_current_vllm_config()
         self.sparse_logits = vllm_config.attention_config.indexer_sparse_logits
         self.candidate_indexer = False
+        rocm_layout = rocm_mxfp4_indexer_layout(vllm_config)
         # aiter's paged MXFP4 kernels write this cache and read it in place.
-        self.rocm_mxfp4 = current_platform.is_rocm() and dsa_indexer_uses_fp4(
-            vllm_config
-        )
+        self.rocm_mxfp4 = rocm_layout == ROCM_MXFP4_PRESHUFFLED
+        # MXFP4 keys in aiter's natural order (gfx1250): vLLM's FP8 scorers
+        # read them through a conversion, the step kernel as they are.
+        self.rocm_natural_mxfp4 = rocm_layout == ROCM_MXFP4_NATURAL
         compilation_config = vllm_config.compilation_config
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")

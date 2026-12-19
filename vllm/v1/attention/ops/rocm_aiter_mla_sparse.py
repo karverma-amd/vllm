@@ -18,6 +18,9 @@ from vllm.distributed import get_tp_group
 from vllm.distributed.parallel_state import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
+    _e4m3_inline,
+)
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
@@ -31,7 +34,7 @@ from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerPrefillMetadata,
 )
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
-from vllm.v1.attention.ops.mxfp4_mla.read import load_mxfp4_rows
+from vllm.v1.attention.ops.mxfp4_mla.read import load_mxfp4_rows, unpack_mxfp4_tile
 from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -113,6 +116,21 @@ def _can_use_aiter_pa_prefill_sparse(q: torch.Tensor, kv: torch.Tensor) -> bool:
 def _indexer_k_is_c4a_block_flat(compress_ratio: int) -> bool:
     """V4.0 C4A is block-flat (NORMAL). Ratio 1 and 2 are 16×16 SHUFFLE."""
     return compress_ratio == 4
+
+
+# `cache_layout` of an indexer K cache that holds MXFP4 keys in aiter's natural
+# order (gfx1250, `rocm_natural_mxfp4_indexer_k_store`): a block's keys' packed
+# E2M1 values (head_dim // 2 bytes each, the lower dim in the low nibble) in
+# key order, then their E8M0 scales (one per 32 dims). The FP8 scorers below
+# read it through `_cp_gather_indexer_mxfp4_as_fp8` (prefill) and
+# `rocm_mxfp4_paged_mqa_logits_triton` (decode).
+INDEXER_K_LAYOUT_MXFP4 = "MXFP4"
+_MXFP4_GROUP = 32
+
+
+def _mxfp4_key_bytes(head_dim: int) -> int:
+    """Bytes of one MXFP4 key: its packed values, then its scales."""
+    return head_dim // 2 + head_dim // _MXFP4_GROUP
 
 
 def indexer_k_cache_is_shuffled(block_size: int) -> bool:
@@ -463,6 +481,11 @@ def cp_gather_indexer_k_quant_cache_triton(
     head_tile_size: int = 16,
     cache_layout: str | None = None,
 ):
+    if cache_layout == INDEXER_K_LAYOUT_MXFP4:
+        _cp_gather_indexer_mxfp4_as_fp8(
+            k_cache, k_fp8, k_fp8_scale, block_table, cu_seqlen, token_to_seq
+        )
+        return
     num_tokens = k_fp8.size(0)
     block_size = k_cache.size(1)
     block_table_stride = block_table.stride(0)
@@ -510,6 +533,136 @@ def cp_gather_indexer_k_quant_cache_triton(
             block_table.shape[1],
             num_blocks,
         )
+
+
+# Token and batch counts change with every prefill chunk; specializing them
+# recompiles mid-serving.
+@triton.jit(do_not_specialize=["num_tokens", "num_batches"])
+def _cp_gather_indexer_mxfp4_as_fp8_kernel(
+    kv_cache_ptr,  # uint8 [n_blks, ...], INDEXER_K_LAYOUT_MXFP4 blocks
+    k_fp8_ptr,  # uint8 view of [num_tokens, HEAD_DIM] fp8
+    k_scale_ptr,  # fp32 [num_tokens]
+    block_table_ptr,  # [batch_size, block_table_stride]
+    cu_seqlen_ptr,  # [batch_size + 1]
+    token_to_seq_ptr,  # [num_tokens]
+    block_size,
+    block_table_stride,
+    kv_cache_stride,
+    HEAD_DIM: tl.constexpr,
+    GROUP: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    num_tokens,
+    num_batches,
+    block_table_width,
+    num_blocks,
+):
+    PACKED: tl.constexpr = HEAD_DIM // 2
+    SCALES: tl.constexpr = HEAD_DIM // GROUP
+    tid = tl.program_id(0)
+    valid_tid = tid < num_tokens
+    batch_id = tl.load(token_to_seq_ptr + tid, mask=valid_tid, other=-1)
+    valid_batch = (batch_id >= 0) & (batch_id < num_batches)
+    safe_batch_id = tl.where(valid_batch, batch_id, 0)
+    batch_start = tl.load(cu_seqlen_ptr + safe_batch_id, mask=valid_batch, other=0)
+    batch_end = tl.load(cu_seqlen_ptr + safe_batch_id + 1, mask=valid_batch, other=0)
+    batch_offset = tid - batch_start
+    valid_token = valid_tid & valid_batch & (tid >= batch_start) & (tid < batch_end)
+    if not valid_token:
+        return
+    block_table_id = batch_offset // block_size
+    block_offset = batch_offset % block_size
+    valid_block_table = (
+        valid_token
+        & (block_table_id >= 0)
+        & (block_table_id < block_table_width)
+        & (block_offset >= 0)
+        & (block_offset < block_size)
+    )
+    safe_block_table_id = tl.where(valid_block_table, block_table_id, 0)
+    block_table_offset = safe_batch_id * block_table_stride + safe_block_table_id
+    block_id = tl.load(
+        block_table_ptr + block_table_offset, mask=valid_block_table, other=-1
+    )
+    valid_block = valid_block_table & (block_id >= 0) & (block_id < num_blocks)
+    # The packed KV layout makes per-block strides large
+    # enough that block_id * stride can exceed 32-bit range.
+    safe_block_id = tl.where(valid_block, block_id, 0).to(tl.int64)
+    safe_block_offset = tl.where(valid_block, block_offset, 0)
+    block_ptr = kv_cache_ptr + safe_block_id * kv_cache_stride
+    packed = tl.load(
+        block_ptr + safe_block_offset * PACKED + tl.arange(0, PACKED)[None, :]
+    )  # [1, PACKED]
+    codes = tl.load(
+        block_ptr
+        + block_size * PACKED
+        + safe_block_offset * SCALES
+        + tl.arange(0, SCALES)[None, :]
+    )  # [1, SCALES]
+    # Every value is an E2M1 code times a power of two: bf16 holds it exactly.
+    key = unpack_mxfp4_tile(packed, codes, 1, HEAD_DIM, GROUP).to(tl.float32)
+    key = tl.reshape(key, (HEAD_DIM,))
+    # The FP8 writer's quantization (indexer_k_norm_rope_store): one
+    # power-of-two scale a key, its largest value within e4m3's range.
+    absmax = tl.maximum(tl.max(tl.abs(key), axis=0), 1e-4)
+    exponent = tl.ceil(tl.log2(absmax * (1.0 / FP8_MAX)))
+    scaled = tl.clamp(key * tl.exp2(-exponent), -FP8_MAX, FP8_MAX)
+    tl.store(
+        k_fp8_ptr + tid * HEAD_DIM + tl.arange(0, HEAD_DIM),
+        scaled.to(tl.float8e4nv).to(tl.uint8, bitcast=True),
+        mask=valid_block,
+    )
+    tl.store(k_scale_ptr + tid, tl.where(valid_block, tl.exp2(exponent), 0.0))
+
+
+def _cp_gather_indexer_mxfp4_as_fp8(
+    k_cache: torch.Tensor,  # [num_blocks, block_size, head_dim // 2 + head_dim // 32]
+    k_fp8: torch.Tensor,
+    k_fp8_scale: torch.Tensor,
+    block_table: torch.Tensor,
+    cu_seqlen: torch.Tensor,
+    token_to_seq: torch.Tensor,
+) -> None:
+    """`cp_gather_indexer_k_quant_cache_triton` for an `INDEXER_K_LAYOUT_MXFP4`
+    cache: each gathered key leaves as the FP8 key and fp32 scale the FP8
+    MQA-logits kernels take.
+
+    The conversion is exact. An E2M1 value has two significant bits and an
+    e4m3 byte holds four, so under the key's one power-of-two scale every
+    value keeps its bits; only a key whose 32-dim groups' scales lie more than
+    2^12 apart loses its smallest values to e4m3's range.
+    """
+    num_tokens = k_fp8.size(0)
+    head_dim = k_fp8.shape[-1]
+    num_blocks, block_size = k_cache.shape[:2]
+    # view() so a cache that is not contiguous within a block raises instead
+    # of being copied on every call.
+    blocks = k_cache.view(num_blocks, -1)
+    if blocks.dtype != torch.uint8 or blocks.shape[1] != block_size * _mxfp4_key_bytes(
+        head_dim
+    ):
+        raise ValueError(
+            f"an MXFP4 indexer K cache of {head_dim}-dim keys holds "
+            f"{_mxfp4_key_bytes(head_dim)} uint8 a key, got {tuple(k_cache.shape)} "
+            f"{k_cache.dtype}"
+        )
+    _cp_gather_indexer_mxfp4_as_fp8_kernel[(num_tokens,)](
+        blocks,
+        k_fp8.view(torch.uint8),
+        k_fp8_scale.view(torch.float32),
+        block_table,
+        cu_seqlen,
+        token_to_seq,
+        block_size,
+        block_table.stride(0),
+        blocks.stride(0),
+        head_dim,
+        _MXFP4_GROUP,
+        448.0,
+        num_tokens,
+        cu_seqlen.shape[0] - 1,
+        block_table.shape[1],
+        num_blocks,
+    )
 
 
 def _unshuffle_indexer_k_values(
@@ -783,6 +936,173 @@ def rocm_fp8_paged_mqa_logits_triton(
     return out_logits
 
 
+@triton.jit
+def _mxfp4_paged_mqa_logits_decode_kernel(
+    q_ptr,  # uint8 view of e4m3 [B, NEXT_N, H, D]
+    kv_ptr,  # uint8 [num_blocks, ...], INDEXER_K_LAYOUT_MXFP4 blocks
+    weights_ptr,  # fp32 [B*NEXT_N, H]
+    ctx_lens_ptr,  # int32 [B*NEXT_N] if CTX_PER_ROW else [B]
+    block_tables_ptr,  # int32 [B, max_blocks]
+    logits_ptr,  # fp32 [B*NEXT_N, max_model_len]
+    stride_q_b,
+    stride_q_n,
+    stride_q_h,
+    stride_w_row,
+    stride_kvblk,
+    stride_bt_b,
+    stride_logits_row,
+    max_blocks,  # block_tables width; guards the block-table gather
+    max_model_len,
+    NUM_HEADS: tl.constexpr,
+    HEAD_SIZE: tl.constexpr,
+    GROUP: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,  # paged-cache page size
+    BLOCK_KV: tl.constexpr,  # positions per tile; must divide BLOCK_SIZE
+    N_SPLITS: tl.constexpr,  # KV-tile parallelism factor (grid dim 1)
+    NEXT_N: tl.constexpr,  # query positions per batch (1 = decode; >1 = MTP verify)
+    CTX_PER_ROW: tl.constexpr,  # ctx_lens is already per-(b, n)
+):
+    PACKED: tl.constexpr = HEAD_SIZE // 2
+    SCALES: tl.constexpr = HEAD_SIZE // GROUP
+    # Grid (B*NEXT_N, N_SPLITS): disjoint KV tiles per program, no host sync.
+    row = tl.program_id(0)
+    split = tl.program_id(1)
+    b = row // NEXT_N
+    n = row % NEXT_N
+    if CTX_PER_ROW:
+        seq_len = tl.load(ctx_lens_ptr + row)
+    else:
+        seq_len = tl.load(ctx_lens_ptr + b) - NEXT_N + n + 1
+    seq_len = tl.minimum(tl.maximum(seq_len, 0), max_model_len)
+
+    h = tl.arange(0, NUM_HEADS)
+    d = tl.arange(0, HEAD_SIZE)
+    # e4m3 bytes decoded here (no typed FP8 load); bf16 holds them exactly.
+    q = _e4m3_inline(
+        tl.load(
+            q_ptr
+            + b * stride_q_b
+            + n * stride_q_n
+            + h[:, None] * stride_q_h
+            + d[None, :]
+        )
+    ).to(tl.bfloat16)  # [H, D]
+    w = tl.load(weights_ptr + row * stride_w_row + h).to(tl.float32)  # [H]
+
+    kv_col = tl.arange(0, BLOCK_KV)
+    for kv_start in tl.range(split * BLOCK_KV, seq_len, N_SPLITS * BLOCK_KV):
+        pos = kv_start + kv_col
+        # Tiles are page-aligned (BLOCK_KV | BLOCK_SIZE), so a tile is one page.
+        logical_blk = kv_start // BLOCK_SIZE
+        blk_ok = logical_blk < max_blocks  # guard against a wild page -> fault
+        mask_pos = (pos < seq_len) & blk_ok
+        page = tl.load(
+            block_tables_ptr + b * stride_bt_b + logical_blk, mask=blk_ok, other=0
+        ).to(tl.int64)
+        pos_in_blk = pos - logical_blk * BLOCK_SIZE  # [BLOCK_KV] == pos % BLOCK_SIZE
+
+        # A block's packed values in key order, then its keys' scales.
+        block_ptr = kv_ptr + page * stride_kvblk
+        packed = tl.load(
+            block_ptr + pos_in_blk[:, None] * PACKED + tl.arange(0, PACKED)[None, :],
+            mask=mask_pos[:, None],
+            other=0,
+        )  # [BLOCK_KV, PACKED]
+        codes = tl.load(
+            block_ptr
+            + BLOCK_SIZE * PACKED
+            + pos_in_blk[:, None] * SCALES
+            + tl.arange(0, SCALES)[None, :],
+            mask=mask_pos[:, None],
+            other=127,
+        )  # [BLOCK_KV, SCALES]
+        kv = unpack_mxfp4_tile(packed, codes, BLOCK_KV, HEAD_SIZE, GROUP)  # bf16
+
+        s = tl.dot(kv, tl.trans(q))  # [BLOCK_KV, H], fp32 accumulate
+        s = tl.maximum(s, 0.0)
+        s = s * w[None, :]
+        s = tl.sum(s, axis=1)  # [BLOCK_KV]
+        tl.store(logits_ptr + row * stride_logits_row + pos, s, mask=mask_pos)
+
+
+def rocm_mxfp4_paged_mqa_logits_triton(
+    q_fp8: torch.Tensor,
+    kv_cache: torch.Tensor,
+    weights: torch.Tensor,
+    context_lens: torch.Tensor,
+    block_tables: torch.Tensor,
+    max_model_len: int,
+) -> torch.Tensor:
+    """`rocm_fp8_paged_mqa_logits` over an `INDEXER_K_LAYOUT_MXFP4` cache
+    (`kv_cache` uint8 [num_blocks, block_size, ..., D // 2 + D // 32]), with
+    the FP8 queries of the other layouts: the keys are decoded in the kernel,
+    so a logit equals the one the prefill path computes over the same key
+    (`_cp_gather_indexer_mxfp4_as_fp8`). No host sync; columns past a row's
+    length are -inf."""
+    batch_size, next_n, num_heads, head_size = q_fp8.shape
+    num_blocks, block_size = kv_cache.shape[:2]
+    if q_fp8.dtype != torch.float8_e4m3fn:
+        raise NotImplementedError(
+            f"the MXFP4 indexer K cache is scored with e4m3fn queries, got {q_fp8.dtype}"
+        )
+    block_kv = min(block_size, 64)
+    if block_kv < 16 or block_size % block_kv:
+        raise ValueError(
+            f"MXFP4 indexer K cache blocks of {block_size} keys: a multiple of 64, "
+            "or 16 or 32"
+        )
+    blocks = kv_cache.view(num_blocks, -1)
+    if blocks.dtype != torch.uint8 or blocks.shape[1] != block_size * _mxfp4_key_bytes(
+        head_size
+    ):
+        raise ValueError(
+            f"an MXFP4 indexer K cache of {head_size}-dim keys holds "
+            f"{_mxfp4_key_bytes(head_size)} uint8 a key, got {tuple(kv_cache.shape)} "
+            f"{kv_cache.dtype}"
+        )
+
+    cl = context_lens.reshape(-1)
+    ctx_per_row = not (next_n > 1 and cl.numel() == batch_size)
+
+    rows = batch_size * next_n
+    out_logits = _decode_logits_workspace(rows, max_model_len)
+    # The top-k of a row reads up to its own length; the candidate kernels and
+    # a DCP merge may look a column past it.
+    out_logits.fill_(float("-inf"))
+
+    # As rocm_fp8_paged_mqa_logits_triton: static at launch, so graph-safe.
+    tiles_cap = (max_model_len + block_kv - 1) // block_kv
+    n_splits = max(1, min(max(1, _decode_cu_count()), tiles_cap, 1024 // rows))
+    _mxfp4_paged_mqa_logits_decode_kernel[(rows, n_splits)](
+        q_fp8.view(torch.uint8),
+        blocks,
+        weights,
+        cl,
+        block_tables,
+        out_logits,
+        q_fp8.stride(0),
+        q_fp8.stride(1),
+        q_fp8.stride(2),
+        weights.stride(0),
+        blocks.stride(0),
+        block_tables.stride(0),
+        out_logits.stride(0),
+        block_tables.shape[1],
+        max_model_len,
+        NUM_HEADS=num_heads,
+        HEAD_SIZE=head_size,
+        GROUP=_MXFP4_GROUP,
+        BLOCK_SIZE=block_size,
+        BLOCK_KV=block_kv,
+        N_SPLITS=n_splits,
+        NEXT_N=next_n,
+        CTX_PER_ROW=ctx_per_row,
+        num_warps=4,
+        num_stages=2,
+    )
+    return out_logits
+
+
 @functools.lru_cache
 def paged_mqa_logits_module():
     paged_mqa_logits_module_path = None
@@ -867,7 +1187,9 @@ def rocm_fp8_paged_mqa_logits(
         max_model_len: Maximum sequence length used to size the logits output.
         compress_ratio: C4A (4) takes block-flat Triton; 1 and 2 stay on AITER.
         cache_layout: Explicit cache layout override; "NORMAL" (block-flat)
-            also takes the Triton path.
+            also takes the Triton path. `INDEXER_K_LAYOUT_MXFP4`: the cache
+            holds MXFP4 keys ([num_blocks, block_size, 1, D/2 + D/32]), which
+            `rocm_mxfp4_paged_mqa_logits_triton` scores.
         dcp_world_size: DCP ranks; with next_n > 1 and DCP the per-row lengths
             are localized per rank, so the call stays on Gluon (see below).
 
@@ -880,6 +1202,11 @@ def rocm_fp8_paged_mqa_logits(
 
     batch_size, next_n = q_fp8.shape[:2]
     block_size = kv_cache_fp8.shape[1]
+
+    if cache_layout == INDEXER_K_LAYOUT_MXFP4:
+        return rocm_mxfp4_paged_mqa_logits_triton(
+            q_fp8, kv_cache_fp8, weights, context_lens, block_tables, max_model_len
+        )
 
     # Block-flat (NORMAL) caches take the Triton path: C4A by ratio, others
     # by explicit cache_layout. Flash/DSv3.2 also skip insert but write SHUFFLE.
@@ -1692,6 +2019,11 @@ def rocm_aiter_sparse_attn_indexer(
     elif not skip_k_cache_insert:
         raise ValueError("k must be provided when skip_k_cache_insert is False")
 
+    if cache_layout == INDEXER_K_LAYOUT_MXFP4 and not skip_k_cache_insert:
+        raise NotImplementedError(
+            "an MXFP4 indexer K cache is written by the model "
+            "(rocm_natural_mxfp4_indexer_k_store), not by this op"
+        )
     if not skip_k_cache_insert:
         k, slot_mapping = maybe_gather_indexer_k(
             k,

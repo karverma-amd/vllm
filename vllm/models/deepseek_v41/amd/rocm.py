@@ -24,6 +24,7 @@ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivati
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.layers.rocm_paged_mxfp4_indexer import (
+    RocmNaturalMxfp4SparseAttnIndexer,
     RocmSparseAttnIndexer,
     RocmSparseMQAIndexer,
 )
@@ -43,6 +44,7 @@ from vllm.models.deepseek_v41.attention import (
 from vllm.models.deepseek_v41.common.ops import (
     combine_topk_swa_indices,
     dequantize_and_gather_k_cache,
+    fused_indexer_q_rope_quant,
 )
 from vllm.models.deepseek_v41.sparse_mla import (
     DeepseekV4FlashMLAMetadata,
@@ -80,6 +82,7 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
 from vllm.v1.attention.ops.rocm_paged_mxfp4_indexer import (
     rocm_mxfp4_indexer_k_store,
     rocm_mxfp4_indexer_q_quant,
+    rocm_natural_mxfp4_indexer_k_store,
 )
 from vllm.v1.kv_cache_interface import KVCacheSpec
 from vllm.v1.worker.workspace import current_workspace_manager
@@ -672,6 +675,71 @@ class DeepseekV41RocmMxfp4Indexer(DeepseekV4Indexer):
         return q, q_scale, weights
 
 
+class DeepseekV41RocmNaturalMxfp4Indexer(DeepseekV4Indexer):
+    """The indexer on MI455X's MXFP4 cache (`rocm_mxfp4_indexer_layout`):
+    aiter's cache op writes the keys in its natural order, which the gfx1250
+    step kernel of --monokernel scores as they are. aiter has no paged MXFP4
+    scorer on gfx1250, so vLLM's own scoring stays on its FP8 kernels: the
+    queries are quantized to FP8 and the layer reads the keys through an
+    exact MXFP4 -> FP8 conversion. `_produce_k` and `forward_q` mirror
+    `DeepseekV4Indexer`'s except for those two calls."""
+
+    attn_cls = RocmNaturalMxfp4SparseAttnIndexer
+
+    def __init__(self, vllm_config: VllmConfig, *args, **kwargs):
+        if vllm_config.attention_config.indexer_sparse_logits:
+            raise ValueError(
+                "attention_config.indexer_sparse_logits on gfx1250 has no MXFP4 "
+                "scorer; the MXFP4 indexer cache is scored densely there."
+            )
+        super().__init__(vllm_config, *args, **kwargs)
+
+    def _produce_k(
+        self,
+        latent: torch.Tensor | None,
+        positions: torch.Tensor,
+        rotary_emb: torch.nn.Module,
+    ) -> None:
+        attn_metadata = get_forward_context().attn_metadata
+        if not isinstance(attn_metadata, dict) or latent is None:
+            return
+        assert self.owns_k
+        indexer_metadata = cast(Any, attn_metadata[self.k_cache.prefix])
+        k_pre, _ = self.wk(latent)
+        rocm_natural_mxfp4_indexer_k_store(
+            k_pre,
+            positions,
+            rotary_emb.cos_sin_cache,
+            self.k_norm.weight,
+            self.k_norm.variance_epsilon,
+            self.k_cache.kv_cache,
+            indexer_metadata.slot_mapping,
+            self.compress_ratio,
+        )
+
+    def forward_q(
+        self,
+        qr: torch.Tensor | QuantizedActivation,
+        qr_scale: torch.Tensor | None,
+        indexer_weights: torch.Tensor,
+        positions: torch.Tensor,
+        rotary_emb: torch.nn.Module,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        q = self._wq_b_proj(qr, qr_scale)
+        q = q.view(-1, self.n_head, self.head_dim)
+        q_fp8, weights = fused_indexer_q_rope_quant(
+            positions,
+            q,
+            rotary_emb.cos_sin_cache,
+            indexer_weights,
+            self.softmax_scale,
+            self.n_head**-0.5,
+            use_fp4=False,
+            weights_out_dtype=torch.float32,
+        )
+        return q_fp8, None, weights
+
+
 class DeepseekV41Gfx942Indexer(DeepseekV4Indexer):
     """vLLM's FP8 indexer, whose layers run the gfx942 top-512 launches of
     ops/topk.py on decode steps (ops/sparse_indexer.py). The attention below
@@ -754,6 +822,8 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
     ) -> type[DeepseekV4Indexer]:
         if k_cache is not None and k_cache.rocm_mxfp4:
             return DeepseekV41RocmMxfp4Indexer
+        if k_cache is not None and k_cache.rocm_natural_mxfp4:
+            return DeepseekV41RocmNaturalMxfp4Indexer
         if _gfx942_monokernel():
             return DeepseekV41Gfx942Indexer
         return super()._indexer_cls(k_cache)
