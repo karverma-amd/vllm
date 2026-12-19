@@ -138,6 +138,60 @@ def test_record_and_index_addresses_are_vllms():
         assert seen == set(range(keys * 128))  # a block's keys tile its value bytes
 
 
+def mxfp4_reference(key):
+    """An MXFP4 key by the format's definition (log2 and the E2M1 grid), not by
+    the kernel's bit steps: a 32-dim group's scale 2^ceil(log2(amax / 6)), then
+    each value to the nearest E2M1 magnitude."""
+    grid = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
+    groups = np.asarray(key, dtype=np.float64).reshape(4, 32)
+    amax = np.maximum(np.abs(groups).max(axis=1), 6.0 * 2.0**-126)
+    codes = np.ceil(np.log2(amax / 6.0)).astype(np.int64) + 127
+    scaled = groups / np.exp2(codes - 127.0)[:, None]
+    nib = np.abs(np.abs(scaled)[..., None] - grid).argmin(-1) | ((scaled < 0) << 3)
+    nib = nib.reshape(64, 2)
+    return (nib[:, 0] | (nib[:, 1] << 4)).astype(np.uint8), codes.astype(np.uint8)
+
+
+def test_an_mxfp4_index_key_is_the_formats():
+    """`encode_index_fp4` (the kernel's `mxfp4_code` / `mxfp4_mul` / `fp4_lane4`
+    steps; aiter's `k_norm_rope_mxfp4_cache` writes the same bytes, checked on a
+    GPU) against the format's definition."""
+    rng = np.random.default_rng(3)
+    for _ in range(300):
+        key = (rng.normal(0, 1, 128) * np.repeat(np.exp2(rng.integers(-20, 20, 4)), 32)).astype(np.float32)
+        key[rng.random(128) < 0.05] = 0.0
+        values, codes = R.encode_index_fp4(key)
+        want_values, want_codes = mxfp4_reference(key)
+        np.testing.assert_array_equal(codes, want_codes)
+        np.testing.assert_array_equal(values, want_values)
+        decoded = R.decode_index_fp4(values, codes)
+        step = np.repeat(np.exp2(codes.astype(np.float64) - 127), 32)
+        # the E2M1 grid's widest gap is 4 .. 6: half of it, in the group's scale
+        assert (np.abs(decoded - key) <= step).all()
+        # no value saturates: the scale is the smallest power of two >= amax / 6
+        assert (np.abs(decoded) <= 6 * step).all()
+        # what the scorer reads is exact in bf16 and in e4m3 under one power-of-two scale (vLLM's FP8 scorers read
+        # the key through that conversion)
+        np.testing.assert_array_equal(bf16(decoded), decoded)
+    zero = R.encode_index_fp4(np.zeros(128, np.float32))
+    assert not zero[0].any() and (R.decode_index_fp4(*zero) == 0).all()
+
+
+def test_an_mxfp4_index_key_is_addressed_as_aiter_writes_it():
+    for keys in (32, 64, 128):
+        seen = set()
+        for slot in range(2 * keys):
+            block, values, codes = R.index_fp4_offsets(slot, keys)
+            p = slot % keys
+            # aiter's natural order: a block's keys' 64-byte rows, then their 4 codes each
+            assert (block, values, codes) == (slot // keys, p * 64, keys * 64 + p * 4)
+            if block == 0:
+                seen.update(range(values, values + 64))
+                seen.update(range(codes, codes + 4))
+        assert seen == set(range(keys * R.INDEX_FP4_ROW_BYTES))  # a block's keys tile its bytes
+    assert R.INDEX_FP4_ROW_BYTES == 68
+
+
 def test_windows_are_vllms():
     for pos in (0, 1, 126, 127, 128, 129, 5000):
         first, length = R.window(pos)

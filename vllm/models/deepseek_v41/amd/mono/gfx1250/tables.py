@@ -18,9 +18,10 @@ bound by `bind_step`, which refills the device tables only when an address or
 a stride changed.
 
 The kernel is built with `kv_rec` (`step.build`): "fp8" for vLLM's fp8_ds_mla
-caches, "fp4" for its nvfp4_ds_mla family. A cache of another record, an
-unaligned base or stride, or a block size that is not a power of two raises
-`MonoUnsupported`.
+caches, "fp4" for its nvfp4_ds_mla family; and with `index_fp4` for an MXFP4
+indexer K cache (`index_keys_fp4`), else for vLLM's FP8 one. A cache of another
+record, an unaligned base or stride, or a block size that is not a power of
+two raises `MonoUnsupported`.
 """
 
 from dataclasses import dataclass
@@ -48,6 +49,7 @@ ENGRAM_ROW = 256  # an Engram table row's FP8 bytes (a UE8M0 scale a 32 of them 
 WINDOW_RECORD = {"fp8": D.REC + 8, "fp4": D.REC_WIN_V41}
 MAIN_RECORD = {"fp8": D.REC + 8, "fp4": D.REC_MAIN_FP4}
 INDEX_RECORD = D.INDEX_DIM + 4  # an FP8 index key and its fp32 scale
+INDEX_RECORD_FP4 = D.INDEX_DIM // 2 + D.INDEX_DIM // 32  # an MXFP4 index key: its E2M1 bytes and 4 UE8M0 codes
 ALIGN = 16  # the kernel's widest store into a cache
 # row entries that are 0 when a layer has none: the values, and the pointers
 # the kernel tests (a non-zero `ibat` runs the scorer) or never reads there
@@ -162,6 +164,21 @@ def cache_view(cache: torch.Tensor, record: int, what: str) -> tuple[int, int, i
     return ptr, stride, cache.shape[1]
 
 
+def index_keys_fp4(target) -> bool:
+    """Whether the target's indexer K caches hold MXFP4 keys in aiter's natural
+    order (`indexer_kv_dtype="mxfp4"` on gfx1250: the cache layers'
+    `rocm_natural_mxfp4`), which `step.build(index_fp4=True)` scores and
+    writes; False for vLLM's FP8 tiles. Caches of both kinds are refused."""
+    kinds = {
+        bool(getattr(b.attn.indexer.k_cache, "rocm_natural_mxfp4", False))
+        for b in target.layers
+        if getattr(b.attn, "indexer", None) is not None and b.attn.indexer.k_cache is not None
+    }
+    if len(kinds) > 1:
+        raise MonoUnsupported("indexer K caches of two formats")
+    return kinds == {True}
+
+
 def table_view(table: torch.Tensor, what: str) -> tuple[int, int]:
     """`(address, words a request)` of an int32 block table `[requests, blocks]`."""
     if table.dtype != torch.int32 or table.ndim != 2 or table.stride(1) != 1:
@@ -208,15 +225,17 @@ class StepTables:
             what differs between ranks (cache addresses and strides) are
             agreed over it before the first collective gather, so every rank
             raises or none does.
+        index_fp4: the build's index key format (`index_keys_fp4`).
     """
 
     def __init__(
         self, K, target, lm_head, draft, text_config, scratch, recv, rank, tp_group,
-        kv_rec, flydsl_backend, noise_token_id, cpu_group=None,
+        kv_rec, flydsl_backend, noise_token_id, cpu_group=None, index_fp4=False,
     ) -> None:
         M, ST, CX = K["step"], K["tail"], K["draft_ctx"]
         self.M, self.ST, self.CX = M, ST, CX
         self.kv_rec, self.recv, self.rank = kv_rec, list(recv), rank
+        self.index_fp4 = bool(index_fp4)
         dev = next(iter(scratch.values())).device
         self.dev = dev
         why = None
@@ -470,7 +489,10 @@ class StepTables:
             a = self.layers[i].attn
             ptr, stride, n = cache_view(a.kv_cache, MAIN_RECORD[kv_rec], f"layer {i} compressed cache")
             caches["main"][i] = (ptr, stride, _log2(n, f"layer {i} compressed records a block"))
-            iptr, istride, keys = cache_view(a.indexer.k_cache.kv_cache, INDEX_RECORD, f"layer {i} indexer cache")
+            iptr, istride, keys = cache_view(
+                a.indexer.k_cache.kv_cache, INDEX_RECORD_FP4 if self.index_fp4 else INDEX_RECORD,
+                f"layer {i} indexer cache",
+            )
             if keys != n or keys % 16:
                 raise MonoUnsupported(f"layer {i} indexer cache blocks of {keys} keys ({n} records)")
             caches["index"][i] = (iptr, istride, keys)

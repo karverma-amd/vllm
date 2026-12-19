@@ -438,10 +438,21 @@ def stage_crow(c, r1):
                 word4 = h16 | (I32(h16.shuffle_xor(1, 32)) << 16)   # (even lanes: their pair's 4 bytes)
                 sw = (hx.lane_gather(code4, I32(0)) | (hx.lane_gather(code4, I32(8)) << 8)
                       | (hx.lane_gather(code4, I32(16)) << 16) | (hx.lane_gather(code4, I32(24)) << 24))
+                if fx.const_expr(kv_rec_of(c)):
+                    # vLLM's MXFP4 indexer K cache (aiter's natural order, rocm_natural_mxfp4_indexer_k_store): the
+                    # key's block at cplane + block * istr, its keys' 64-byte rows first (at 64 p), then their 4 codes
+                    # each (at 64 crpp + 4 p); index_score.fp4_row reads it
+                    koff = row % c["crpp"]
+                    kblk = c["cplane"] + i64(phys2) * c["istr"]
+                    krow = kblk + i64(koff * 64)
+                    kcodes = kblk + i64(c["crpp"] * 64 + koff * 4)
+                else:
+                    krow = c["cplane"] + flat * 64
+                    kcodes = c["cscale"] + flat * 4
                 if l % 2 == 0:
-                    c["stx"](c["cplane"] + flat * 64 + i64((l // 2) * 4), word4)
+                    c["stx"](krow + i64((l // 2) * 4), word4)
                 if l == 0:
-                    c["stx"](c["cscale"] + flat * 4, sw)
+                    c["stx"](kcodes, sw)
             elif fx.const_expr(kv_rec_of(c)):
                 # vLLM's indexer K cache (indexer_k_norm_rope_store, ROCm tiles): the key's block at cplane + block *
                 # istr, 16-key x 16-dim value tiles (dims 16 j .. of key p at (p // 16) 2048 + 256 j + 16 (p % 16)),

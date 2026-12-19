@@ -54,7 +54,7 @@ from .config import ROWS_PER_REQ, TP, admission_refusal
 from .inputs import NGRAM, OUT_SLOT_ROW, SP_ROWS, SamplingRows, fill_step, step_refusal
 from .kernels import dims as D
 from .numa_opt_out import opt_out_of_numa_balancing
-from .tables import StepTables, group_agree
+from .tables import StepTables, group_agree, index_keys_fp4
 from .weights import MonoUnsupported
 
 logger = init_logger(__name__)
@@ -386,6 +386,8 @@ class StepRunner:
         if M.ES.NGR != NGRAM:
             raise MonoUnsupported(f"Engram n-grams of {M.ES.NGR} tokens")
         self.kv_rec = kv_rec
+        # the index keys the build scores and writes: MXFP4 (the caches of indexer_kv_dtype="mxfp4") or vLLM's FP8 tiles
+        self.index_fp4 = index_keys_fp4(target)
         self.softmax_scale = float(target.layers[0].attn.scale)
         self.draft_rope = draft.layers[0].attn.rotary_emb.cos_sin_cache
         self.scratch = {
@@ -463,7 +465,7 @@ class StepRunner:
         self.tables = StepTables(
             self.K, target, lm_head, draft, text_config, self.scratch, self.recv, self.rank,
             group.device_group, kv_rec, Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16, noise_token_id,
-            cpu_group=self.cpu_group,
+            cpu_group=self.cpu_group, index_fp4=self.index_fp4,
         )
         self.sampling = SamplingRows(forced)
         # the preparation launch's pointers (`kernels/prep.py` keys), refilled when an address changes
@@ -487,9 +489,11 @@ class StepRunner:
         self.launchers = self._build()
         self._fast: list = [None, None, None, None]
         logger.info(
-            "gfx1250 step: built in %.1f s, %.1f MB scratch, %.1f MB receive, kv %s, routed up/gate activations %s%s%s (rank %d)",
+            "gfx1250 step: built in %.1f s, %.1f MB scratch, %.1f MB receive, kv %s, index keys %s, "
+            "routed up/gate activations %s%s%s (rank %d)",
             time.perf_counter() - t0, sum(t.numel() for t in self.scratch.values()) / 2**20,
-            nbytes / 2**20, kv_rec, ug_act, "" if forced is None else f", forced acceptance {forced}",
+            nbytes / 2**20, kv_rec, "mxfp4" if self.index_fp4 else "fp8", ug_act,
+            "" if forced is None else f", forced acceptance {forced}",
             ("" if self._rotation is None else f", cluster rotation {self._rotation}")
             + (", draft launch stamps (a measurement build)" if self._gap else "")
             + (", layer stamps (a measurement build)" if self._layer_stamps else ""), self.rank,
@@ -507,8 +511,8 @@ class StepRunner:
         M = self.K["step"]
         built = [
             M.build(ROWS_PER_REQ, self.rank, NL=NL, ndr=NDR, trd=D.DSPARK_W, part=part,
-                    sources=self._sources, kv_rec=self.kv_rec, ug_fp4=self._ug_fp4, draft_stamps=self._gap,
-                    layer_stamps=self._layer_stamps)
+                    sources=self._sources, kv_rec=self.kv_rec, index_fp4=self.index_fp4, ug_fp4=self._ug_fp4,
+                    draft_stamps=self._gap, layer_stamps=self._layer_stamps)
             for part in ("target", "draft")
         ]
         look, S = self.tables.lookup, self.scratch

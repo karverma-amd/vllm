@@ -90,6 +90,29 @@ def test_the_two_packed_formats_are_two_builds():
         step.build(C.ROWS_PER_REQ, 0, part="draft", sources="test", kv_rec="fp4", kv_fp4=True)
 
 
+@pytest.mark.parametrize("rank", [0, D.TP - 1])
+def test_the_mxfp4_index_keys_are_a_build_of_the_target_launch(rank):
+    """`index_fp4` over vLLM's caches: the scorer and the compressor address
+    aiter's natural-order MXFP4 keys (`index_score.fp4_row`). The draft launch
+    scores no index keys; the default build is unchanged."""
+    fp8 = launcher_code_objects(build(C.ROWS_PER_REQ, "target", rank=rank)[0])[0]
+    launch, _ = step.build(
+        C.ROWS_PER_REQ, rank, part="target", sources="test", NL=C.NL, ndr=C.NDR,
+        trd=C.SPEC_TOKENS, kv_rec="fp8", index_fp4=True,
+    )
+    launch(0, 0, 0, 0, 0, 1.0, 0, 0, 0, C.NL, 0)
+    (fp4,) = launcher_code_objects(launch)
+    assert fp4 != fp8 and Q.code_object_target(fp4) == (C.ARCH, 32)
+    assert Q.scratch_bytes(fp4) <= SCRATCH_BOUND["target"]
+    draft, _ = step.build(
+        C.ROWS_PER_REQ, rank, part="draft", sources="test", NL=C.NL, ndr=C.NDR,
+        trd=C.SPEC_TOKENS, kv_rec="fp8", index_fp4=True,
+    )
+    draft(0, 0, 0, 0, 0, 1.0, 0, 0, 0, C.NL, 0)
+    assert launcher_code_objects(draft) == launcher_code_objects(build(C.ROWS_PER_REQ, "draft", rank=rank)[0])
+    assert launcher_code_objects(build(C.ROWS_PER_REQ, "target", rank=rank)[0])[0] == fp8
+
+
 def test_the_routed_up_gate_activations_are_a_build_switch():
     """`ug_fp4=False` keeps MXFP8 activations in the target's routed up / gate
     GEMM (ROCm/ATOM #4542 reads MXFP4 there); the draft launch has no such path."""
