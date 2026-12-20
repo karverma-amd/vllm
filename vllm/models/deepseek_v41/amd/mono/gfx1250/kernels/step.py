@@ -72,8 +72,10 @@ LITE_PAD = 4096   # the kt-lite stamps (256 CTAs x 4 B) past the STOP word, in t
 # [layer 0 .. LAYERS + DRAFT_LAYERS][point][CTA role], the low 32 bits of the 100 MHz steady counter when thread 0 of the
 # CTA with that (rotated) role reaches the layer's point 0 (its entry: A, kv, C, the index stages, D follow), 3 (before
 # E4: wo_a, wo_b and the attention's TP sum follow), 4 (past that sum: the FFN post, router, top-k and UG follow),
-# 1 (the routed down) and 2 (the push .. the layer's end); in time order 0, 3, 4, 1, 2
-LSTAMP_PAD, LSTAMP_PARTS = 8192, 5
+# 1 (the routed down) and 2 (the push .. the layer's end); and before D: 7 (every layer), on a layer with a scorer also
+# 5 (the index query, compressor and iquant are behind: the scorer follows) and 6 (past the scorer: the selection
+# follows). In time order 0, 5, 6, 7, 3, 4, 1, 2
+LSTAMP_PAD, LSTAMP_PARTS = 8192, 8
 LSTAMP_BYTES = (D.LAYERS + D.DRAFT_LAYERS) * LSTAMP_PARTS * D.CTAS * 4
 assert LSTAMP_PAD >= LITE_PAD + 4 * D.CTAS and LSTAMP_PAD + LSTAMP_BYTES <= (2 << 20), "recv: layer stamps past the kt-lite ones, inside 2 MB"
 assert ES.LOOK_OFF >= ST.SOFF2 + 4096 and ES.LOOK_END == RECV_HALF   # (englook) its words past the tail's
@@ -710,6 +712,9 @@ def layer_part(E, Ly, part):
         newA = fx.Int32(1) != fx.Int32(0)
         Lp = (Ly == fx.Int32(L0)).select(fx.Int32(LEND), Ly - 1)   # (stage 0: the a* weights of the entry row NL + NDR)
     lastL = Ly >= LEND - 1
+    # (vLLM, measurement: build(layer_stamps=True)) this CTA's stamp words of the layer, point 0's; dead code otherwise
+    LSTF = bool(E.get("LST", False))
+    lsa = E["lsb"] + i64(STOP_OFF + LSTAMP_PAD) + (i64(Ly) * (LSTAMP_PARTS * D.CTAS) + i64(b)) * 4
 
     def plog(off):
         return fptr(fp, "plog") + i64(off)
@@ -1078,6 +1083,8 @@ def layer_part(E, Ly, part):
                             iscale=ltab(fp, Ly, "iscale")(), istr=ltab(fp, Ly, "istr")(),
                             prewait=lambda: SC.iq_wait(lc + i64(LY.IQ_DONE), lc + i64(LY.INDEX_QUANT), hx.opaque_v(fx.thread_idx.x), iqonly, NIQC),
                             early=early, crflag=crf, crtag=crtag, codeend=fptr(fp, "cyc") + i64(CODE_END_OFF), niq=NIQC)
+                if fx.const_expr(LSTF):   # (vLLM, measurement) the scorer follows
+                    hx.lite_put(lsa + i64(5 * D.CTAS * 4))
                 cs_._th["seltag"] = lambda: hx.epoch32(tep, Ly, 3)   # (the layer's irow tag, made where used: no value live across the chain)
                 dict.__setitem__(cs_, "seltag", None)
                 lfl3 = ltab(fp, Ly, "lflags")()
@@ -1128,6 +1135,8 @@ def layer_part(E, Ly, part):
                             iprefetch(32, 24)
                 if segw == (fx.Int32(0) != fx.Int32(0)):
                     handoff(lc + i64(LY.SCORE), t, True)
+                if fx.const_expr(LSTF):   # (vLLM, measurement) the selection follows
+                    hx.lite_put(lsa + i64(6 * D.CTAS * 4))
                 # (the selection tree's levels past the first only when a row has more than one level-0 list: every row's
                 # input count n <= SEG -> level 0 already writes the final picks; its empty level-1 pass + handoff skipped)
                 lnr = hx.opaque_v(fx.thread_idx.x) % 32
@@ -1233,6 +1242,8 @@ def layer_part(E, Ly, part):
                                      oc=mh + i64(MC_OC_SLOT) * TK.MC_LAYER)
                     # (no SELECT0 handoff: the picks are tagged data in irow, D polls its keys' words; selown)
 
+    if fx.const_expr(LSTF):   # (vLLM, measurement) this CTA's A, kv, C and index stages are behind: D follows
+        hx.lite_put(lsa + i64(7 * D.CTAS * 4))
     # ---- D (on cflag / kvflag) -> dflag;  D-idle CTAs: this layer's attention mix partials + Sinkhorn
     # (design 8 A/B, 11-12: TileRT's separate A2 merge CTAs +2.1 us; the merge stays in the hardware cluster)
     if fx.const_expr(not DRS):   # (anchor D) the code past here on a 256-byte boundary

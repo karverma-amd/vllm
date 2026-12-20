@@ -92,7 +92,7 @@ WQKV_EARLY_ENV = "VLLM_DSV41_MONO_WQKV_EARLY"
 # before the attention's stage C, and C while those stores drain (`step.build(index_front=...)`); "1" keeps the
 # compressor GEMM in the front, "2" runs it past C.
 INDEX_FRONT_ENV = "VLLM_DSV41_MONO_INDEX_FRONT"
-# A file prefix: every CTA stamps five points of each layer (`step.build(layer_stamps=True)`), and one step
+# A file prefix: every CTA stamps up to eight points of each layer (`step.build(layer_stamps=True)`), and one step
 # in `LSTAMP_EVERY` is appended to `<prefix>.rank<r>.bin` (`layer_stamp_record`): where a launch's time goes, layer by
 # layer. A measurement build: both launches' code differs, so their times are this build's.
 LAYER_STAMPS_ENV = "VLLM_DSV41_MONO_LAYER_STAMPS"
