@@ -83,6 +83,15 @@ UG_ACT_ENV = "VLLM_DSV41_MONO_UG_ACT"
 # into what ran after the target launch (vLLM's sampler outputs and state update), the draft launch, and what ran after
 # it (the next step's inputs and the preparation launch). A measurement build: the draft launch's code differs.
 GAP_ENV = "VLLM_DSV41_MONO_GAP"
+# Two orderings inside a layer (the same stages and arithmetic; from SGLang's gfx1250 port of this kernel). Off unless
+# set; they must be the same on every rank of the group.
+# "1": the column owners prefetch the next layer's stage-A weights while the TP sum of the layer's output is in flight
+# (`step.build(wqkv_early=True)`), both launches.
+WQKV_EARLY_ENV = "VLLM_DSV41_MONO_WQKV_EARLY"
+# "1" or "2": the target launch's indexer layers run the index front (the index query, the head weights, their count)
+# before the attention's stage C, and C while those stores drain (`step.build(index_front=...)`); "1" keeps the
+# compressor GEMM in the front, "2" runs it past C.
+INDEX_FRONT_ENV = "VLLM_DSV41_MONO_INDEX_FRONT"
 # A file prefix: every CTA stamps five points of each layer (`step.build(layer_stamps=True)`), and one step
 # in `LSTAMP_EVERY` is appended to `<prefix>.rank<r>.bin` (`layer_stamp_record`): where a launch's time goes, layer by
 # layer. A measurement build: both launches' code differs, so their times are this build's.
@@ -202,6 +211,17 @@ def rotation_mode(value: str | None) -> str | int | None:
     if value in {str(r) for r in range(ROT_N)}:
         return int(value)
     raise MonoUnsupported(f"{ROTATION_ENV}={value!r}: off, vote or 0..{ROT_N - 1}")
+
+
+def layer_orderings(environ=os.environ) -> tuple[bool, int]:
+    """`WQKV_EARLY_ENV` and `INDEX_FRONT_ENV`: (wqkv_early, index_front) of `step.build`."""
+    early = environ.get(WQKV_EARLY_ENV) or "0"
+    if early not in ("0", "1"):
+        raise MonoUnsupported(f"{WQKV_EARLY_ENV}={early!r}: 0 or 1")
+    front = environ.get(INDEX_FRONT_ENV) or "0"
+    if front not in ("0", "1", "2"):
+        raise MonoUnsupported(f"{INDEX_FRONT_ENV}={front!r}: 0, 1 or 2")
+    return early == "1", int(front)
 
 
 def rotation_class(stamps: np.ndarray) -> int | None:
@@ -423,6 +443,7 @@ class StepRunner:
             raise MonoUnsupported(f"{UG_ACT_ENV}={ug_act!r}: fp4 or fp8")
         self._ug_fp4 = ug_act == "fp4"
         self._gap = os.environ.get(GAP_ENV, "0") == "1"
+        self._wqkv_early, self._index_front = layer_orderings()
         self._host_times: list[tuple] = []  # (a GAP_ENV build) the host's side of each step
         self._stop_wait = 0.0
         self._t_issued = 0.0  # (a GAP_ENV build) when the host had issued the last target launch
@@ -496,7 +517,9 @@ class StepRunner:
             "" if forced is None else f", forced acceptance {forced}",
             ("" if self._rotation is None else f", cluster rotation {self._rotation}")
             + (", draft launch stamps (a measurement build)" if self._gap else "")
-            + (", layer stamps (a measurement build)" if self._layer_stamps else ""), self.rank,
+            + (", layer stamps (a measurement build)" if self._layer_stamps else "")
+            + (", the next layer's stage-A weights prefetched early" if self._wqkv_early else "")
+            + (f", index front before stage C (mode {self._index_front})" if self._index_front else ""), self.rank,
         )
 
     # ------------------------------------------------------------ builds
@@ -512,7 +535,8 @@ class StepRunner:
         built = [
             M.build(ROWS_PER_REQ, self.rank, NL=NL, ndr=NDR, trd=D.DSPARK_W, part=part,
                     sources=self._sources, kv_rec=self.kv_rec, index_fp4=self.index_fp4, ug_fp4=self._ug_fp4,
-                    draft_stamps=self._gap, layer_stamps=self._layer_stamps)
+                    draft_stamps=self._gap, layer_stamps=self._layer_stamps, wqkv_early=self._wqkv_early,
+                    index_front=self._index_front if part == "target" else 0)
             for part in ("target", "draft")
         ]
         look, S = self.tables.lookup, self.scratch

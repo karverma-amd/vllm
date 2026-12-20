@@ -166,6 +166,55 @@ def test_the_layer_stamps_are_a_measurement_build_of_both_launches():
     assert end <= R.recv_bytes(step.STOP_OFF, step.STOP_OFF + step.LITE_PAD)
 
 
+def test_the_two_layer_orderings_are_builds_of_their_launches():
+    """`wqkv_early` (both launches) and `index_front` (the target launch's
+    indexer layers) are builds of their own, within the scratch bounds. The
+    draft launch has no indexer layer, and the default builds are unchanged."""
+    def elf(part, **kw):
+        launch, _ = step.build(
+            C.ROWS_PER_REQ, 0, part=part, sources="test", NL=C.NL, ndr=C.NDR,
+            trd=C.SPEC_TOKENS, kv_rec="fp8", **kw,
+        )
+        launch(0, 0, 0, 0, 0, 1.0, 0, 0, 0, C.NL, 0)
+        (code,) = launcher_code_objects(launch)
+        return code
+
+    target, draft = elf("target"), elf("draft")
+    early = {"target": elf("target", wqkv_early=True), "draft": elf("draft", wqkv_early=True)}
+    fronts = [elf("target", index_front=mode) for mode in (1, 2)]
+    assert len({target, early["target"], *fronts}) == 4 and early["draft"] != draft
+    for code in (early["target"], *fronts):
+        assert Q.code_object_target(code) == (C.ARCH, 32)
+        assert Q.scratch_bytes(code) <= SCRATCH_BOUND["target"]
+    assert Q.scratch_bytes(early["draft"]) <= SCRATCH_BOUND["draft"]
+    assert elf("draft", index_front=2) == draft
+    assert elf("target") == target
+    with pytest.raises(AssertionError):
+        step.build(C.ROWS_PER_REQ, 0, part="target", sources="test", kv_rec="fp8", index_front=3)
+
+
+@pytest.mark.parametrize("mode", [1, 2])
+def test_the_index_fronts_lds_regions_are_not_live_together(mode, monkeypatch):
+    """With `index_front` stage C runs between the index front and the rest of
+    the index chain, over LDS the compressor GEMM and the iquant words also
+    use: never in the same stage (`step.index_front_lds`)."""
+    rows = {name: (lo, hi, first, last) for name, lo, hi, first, last in step.index_front_lds(C.ROWS_PER_REQ, mode)}
+    part, cgk, words = rows["C.part"], rows["cgk.part"], rows["iquant.words"]
+    assert part[0] <= cgk[0] and cgk[1] <= part[1] and part[0] <= words[0] and words[1] <= part[1]
+    assert cgk[2:] == (("front", "front") if mode == 1 else ("post", "post"))
+    assert part[2:] == ("C", "C") and words[2:] == ("post", "post")
+    assert rows["rx.pf"][0] >= rows["C.ss"][1]
+    # a compressor GEMM that ran beside C would be refused
+    table = step.index_front_table
+    monkeypatch.setattr(
+        step, "index_front_table",
+        lambda TR, m: [(n, lo, hi, "C" if n == "cgk.part" else a, "C" if n == "cgk.part" else b)
+                       for n, lo, hi, a, b in table(TR, m)],
+    )
+    with pytest.raises(AssertionError, match="cgk.part"):
+        step.index_front_lds(C.ROWS_PER_REQ, mode)
+
+
 def test_the_start_stamps_are_past_the_stop_area():
     assert step.LITE_PAD >= R.STOP_WORDS * 4
 

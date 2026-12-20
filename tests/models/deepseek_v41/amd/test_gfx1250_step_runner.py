@@ -299,3 +299,12 @@ def test_a_refused_numa_opt_out_only_warns(tmp_path, monkeypatch):
     switch.write_text("1\n")
     monkeypatch.setattr(N, "NUMA_BALANCING", str(switch))
     assert not N.opt_out_of_numa_balancing(lambda number, *args: -1, "x86_64")  # EPERM without CAP_SYS_NICE
+
+
+def test_the_layer_orderings_are_read_from_the_environment():
+    assert R.layer_orderings({}) == (False, 0)
+    assert R.layer_orderings({R.WQKV_EARLY_ENV: "1", R.INDEX_FRONT_ENV: "2"}) == (True, 2)
+    assert R.layer_orderings({R.WQKV_EARLY_ENV: "", R.INDEX_FRONT_ENV: "1"}) == (False, 1)
+    for bad in ({R.WQKV_EARLY_ENV: "2"}, {R.INDEX_FRONT_ENV: "3"}, {R.INDEX_FRONT_ENV: "on"}):
+        with pytest.raises(R.MonoUnsupported):
+            R.layer_orderings(bad)
