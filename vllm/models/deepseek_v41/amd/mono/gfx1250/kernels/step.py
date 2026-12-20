@@ -272,8 +272,40 @@ L0_MID_KB, L0_MID_ONE_IN = 96, 16   # layer 0's mid-layer L2 code prefetch (targ
 CODE_PF_KB = 160   # the target entry's L2 code prefetch: the layer loop's hot code (layout checked: inside .text)
 
 
+INDEX_FRONT_SEQ = ("front", "C", "post")
+IQ_WORDS = 504   # LDS: the CTA's iquant count and tag (layer_part's IQ_LCNT, IQ_LFLAG)
+
+
+def index_front_table(TR, mode):
+    """(index_front) The LDS an indexer layer's stages touch around stage C, bytes from the kernel's LDS base: rows
+    (name, lo, hi, first stage, last stage) over INDEX_FRONT_SEQ. A wave runs the three in order; C's CTA barriers (its
+    first, past the front; its last, past its stores) separate them for every wave. mode 1: the compressor GEMM in the
+    front; 2: past C."""
+    assert mode in (1, 2), mode
+    cg = "front" if mode == 1 else "post"
+    sub = SC.IP.score_sub(TR, CTAS)
+    return [("C.part", 0, 8 * 32 * 8 * 4, "C", "C"),                     # (stage_C: wave w lane l's 8 f32 at (w 32 + l) 32)
+            ("C.ss", AS.A2_SSO, AS.A2_SSO + 6 * 4, "C", "C"),            # (its spare wave's row sums, read in its epilogue)
+            ("cgk.tag", CS.CGK_TAG, CS.CGK_TAG + 3 * 4, cg, cg),         # (stage_cgemm_split: waves 4..6's tags, read by wave 7)
+            ("cgk.part", CS.CGK_LDS, CS.CGK_LDS + 3 * 1024, cg, cg),
+            ("iquant.words", IQ_WORDS, IQ_WORDS + 8, "post", "post"),    # (wave 3, past its KV_C poll)
+            ("rx.pf", SC.O_PF, SC.O_PF + SC.SCORE_RB * sub * 256 * 8, "post", "post")]   # (rx_prefill -> the scorer)
+
+
+def index_front_lds(TR, mode):
+    """Asserts that no two of index_front_table's regions overlap in bytes while their stages intersect. Returns the rows."""
+    rows = index_front_table(TR, mode)
+    at = {n: i for i, n in enumerate(INDEX_FRONT_SEQ)}
+    live = lambda r: set(range(at[r[3]], at[r[4]] + 1))
+    bad = [f"{a[0]} [{a[1]}, {a[2]}) {a[3]}..{a[4]} x {b[0]} [{b[1]}, {b[2]}) {b[3]}..{b[4]}"
+           for i, a in enumerate(rows) for b in rows[i + 1:] if a[1] < b[2] and b[1] < a[2] and live(a) & live(b)]
+    assert not bad, f"index_front {mode}: LDS regions live together at TR={TR}: " + "; ".join(bad)
+    return rows
+
+
 def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sources="", moe_ids="ids", split=False,
-          index_fp4=False, kv_fp4=False, kv_rec=False, ug_fp4=True, draft_stamps=False, layer_stamps=False):
+          index_fp4=False, kv_fp4=False, kv_rec=False, ug_fp4=True, draft_stamps=False, layer_stamps=False,
+          wqkv_early=False, index_front=0):
     """The step kernel for TR target rows (TR // 6 requests) and trd draft rows (5 a request); NL target layers (NL < 40
     and ndr 0: a bring-up / shadow build of the first layers only). part: "all" (one launch), or the step as two launches
     on one stream: "target" (entry, target layers, head, sampling, verification) then "draft" (draft context, metadata,
@@ -282,7 +314,8 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
     parameter is in `keyed`, which the kernel and the launcher reference: all of them reach FlyDSL's JIT cache key (an edit to a helper
     the cache walk does not reach still rebuilds).
     ug_fp4: the target launch's routed up / gate GEMM reads MXFP4 activations (ROCm/ATOM #4542's q8T, the default); False
-    keeps MXFP8 activations there, as #4540's kernel and vLLM's regular path compute them."""
+    keeps MXFP8 activations there, as #4540's kernel and vLLM's regular path compute them.
+    wqkv_early, index_front: two orderings inside a layer (the same stages, the same arithmetic), off by default."""
     assert part in ("all", "target", "draft")
     assert ES.look_ok(TR), TR   # (englook) the entry's Engram row pushes fit the receive half (every served width)
     kv_rec = {False: False, True: "fp8", "fp8": "fp8", "fp4": "fp4"}[kv_rec]   # vLLM's caches: fp8_ds_mla, or nvfp4_ds_mla
@@ -304,6 +337,23 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
     layer_stamps = bool(layer_stamps)
     if layer_stamps:
         keyed = keyed + (("layer_stamps", True),)
+    # (two orderings of SGLang's gfx1250 port of this kernel, 2026-12-20; the same stages and the same arithmetic. Off by
+    # default: the default build's code and key are unchanged)
+    # wqkv_early: the 160 column owners prefetch the next layer's stage-A weights (their wqkv tile) to L2 while the TP
+    # sum of the layer's output is in flight, before their receive poll, not after their attention post. A cache hint.
+    wqkv_early = bool(wqkv_early)
+    if wqkv_early:
+        keyed = keyed + (("wqkv_early", True),)
+    # index_front: the one-request target's indexer layers run the index front (the wait for the query blocks, iq, iw,
+    # their KV_C count) before stage C, and C while those stores drain and the counts arrive; nothing of the index chain
+    # reads C's output (D does, past the selection). 1: the compressor GEMM stays in the front (C's first barrier waits
+    # for it); 2: it runs past C. The draft launch has no indexer layer.
+    assert index_front in (0, 1, 2), index_front
+    if part == "draft" or TR != D.ROWS_PER_REQ:
+        index_front = 0
+    if index_front:
+        index_front_lds(TR, index_front)   # (build-time check only: no device code)
+        keyed = keyed + (("index_front", index_front),)
     L = smem_layout(TR)
     TPG = TR * 10 // 3
     stx = hx.stx_dev
@@ -450,7 +500,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
                 target_layer(dict(S=sys.modules[__name__], fp=fp, cnt=cnt, scale=scale, tep=tep, rank=rank, ifp4=index_fp4, kvfp4=kv_fp4, kvrec=kv_rec,
                                      TR=TRD if DRS else TR, NL=NL, L0=seg_lo, LEND=seg_hi, DRS=DRS,
                                      moe_ids="ids" if DRS else moe_ids, dh=ST.tptr(tp, "dh") if DRS else None, HWOFF=HWOFF,
-                                     LST=layer_stamps, lsb=rbase), Ly)
+                                     LST=layer_stamps, lsb=rbase, wqe=wqkv_early, idxf=index_front), Ly)
         if fx.const_expr(part == "target"):   # the step's first launch ends with the head, sampling and verification
             if wv < 8:
                 t = hx.opaque_v(fx.thread_idx.x)
@@ -637,6 +687,7 @@ def layer_part(E, Ly, part):
     fptr, ltab, cwith = S.fptr, S.ltab, S.cwith
     moe_ids = E["moe_ids"]
     DRS = E.get("DRS", False)            # (the draft segment: TRD rows, 128 experts top-3, the draft metadata)
+    WQE = bool(E.get("wqe", False))      # (wqkv_early) the owners' next-layer wqkv prefetch before their TP poll
     RNE, RTOPK, DSUF = D.EXPERTS, FS.TOPK, ""
     if fx.const_expr(DRS):
         RNE, RTOPK, DSUF = D.DRAFT_EXPERTS, D.DRAFT_TOPK, "_d"
@@ -761,6 +812,8 @@ def layer_part(E, Ly, part):
             if Ly + 1 < LEND:   # (afpf) TP2 in flight: the next layer's FFN mix weights of this owner's cols -> L2
                 pf_rows(ltab(fp, Ly + 1, "fnh")() + i64((b // 2) * 128), D.HID * 2, FS.NMIX * 4, 128, t)
                 pf_rows(ltab(fp, Ly + 1, "fnl")() + i64((b // 2) * 128), D.HID * 2, FS.NMIX * 4, 128, t)
+                if fx.const_expr(WQE):   # (wqkv_early) and this owner's next-layer wqkv tile (every owner is a stage-A CTA)
+                    pf_rows(ltab(fp, Ly + 1, "wqkv")() + i64((b // 2) * 16) * D.HID + i64((b % 2) * 2560), D.HID, 16, 2560, t)
             xs_ = MS.recv_owner_s(dict(t=t, b=b, rank=rank, recv=c["recv"]), par * 2 + 1, hx.epoch32(tep, Ly, 0), TR)   # (streaming)
         if b >= FS.NOWN:
             hx.bar_lds()   # (nsw) LDS only: push_row's puts need no local drain (the next publish drains them)
@@ -779,8 +832,12 @@ def layer_part(E, Ly, part):
                 FS.xh_out(dict(t=tq5, b=b, w=tq5 // 32, l=tq5 % 32, sm=sm + FLO, x1g=plog(X1A), part2=plog(P2A),
                                nw=ltab(fp, Ly, "anw")(), norm_eps=D.RMS_EPS, xh=XHP, pflag=apnfl, ptag=apntg), TR)
         # the next layer's stage-A weights (wqkv tile) and norm weight -> L2
-        if (b < 224) & (Ly + 1 < LEND):
-            pf_rows(ltab(fp, Ly + 1, "wqkv")() + i64((b // 2) * 16) * D.HID + i64((b % 2) * 2560), D.HID, 16, 2560, t)
+        if fx.const_expr(not WQE):
+            if (b < 224) & (Ly + 1 < LEND):
+                pf_rows(ltab(fp, Ly + 1, "wqkv")() + i64((b // 2) * 16) * D.HID + i64((b % 2) * 2560), D.HID, 16, 2560, t)
+        if fx.const_expr(WQE):   # (wqkv_early) the owners' went out before their TP poll
+            if (b >= FS.NOWN) & (b < 224) & (Ly + 1 < LEND):
+                pf_rows(ltab(fp, Ly + 1, "wqkv")() + i64((b // 2) * 16) * D.HID + i64((b % 2) * 2560), D.HID, 16, 2560, t)
         if b < D.HID * 2 // 128:
             pf_rows(ltab(fp, Ly, "anw")() + i64(b) * 128, 128, 1, 128, t)
 
@@ -823,10 +880,18 @@ def layer_part(E, Ly, part):
             # row's gate (ffn_post_owner's engkv) -- no copy of slot 1 to slot 0 and no KV_C handoff for it
 
     # ---- kv, C (on A2 flags) -> kvflag / cflag
-    preC = AS.stage_C_pre(cwith(c, **v3a))   # (C's weights / RoPE in flight during the kv CTAs' kv rows too)
-    if fx.const_expr(DRS):   # (kvh) target: the kv rows run on the kv CTAs' helper waves (layer_part part 3)
-        stage_kv(cwith(c, **v3a))
-    stage_C(cwith(c, **v3a, preC=preC))
+    # (index_front: the one-request target) on the indexer layers C runs inside the index block instead (past the index
+    # front, before wave 3's KV_C poll: below); the plain layers keep it here
+    IDXF = E.get("idxf", 0) if (not DRS and Lx["MT"] == 1) else 0
+    if fx.const_expr(not IDXF):
+        preC = AS.stage_C_pre(cwith(c, **v3a))   # (C's weights / RoPE in flight during the kv CTAs' kv rows too)
+        if fx.const_expr(DRS):   # (kvh) target: the kv rows run on the kv CTAs' helper waves (layer_part part 3)
+            stage_kv(cwith(c, **v3a))
+        stage_C(cwith(c, **v3a, preC=preC))
+    if fx.const_expr(IDXF):
+        if hx.likely(lfl(8) == (fx.Int32(0) != fx.Int32(0))):   # (a plain layer: C as above)
+            preCp = AS.stage_C_pre(cwith(c, **v3a))
+            stage_C(cwith(c, **v3a, preC=preCp))
 
     # ---- indexer layers: iq / iw / compressor GEMM, iquant / compressor rows, scorer + selection
     if fx.const_expr(not DRS):   # (c1 code size) the draft rows' lflags are 0: no index chain / KV_C handoff in the draft launch
@@ -851,22 +916,50 @@ def layer_part(E, Ly, part):
             ci = cwith(c, iqw=ltab(fp, Ly, "iqw")(), iqws=ltab(fp, Ly, "iqws")(), iww=ltab(fp, Ly, "iww")(),
                        iq=fptr(fp, "iq"), iwp=fptr(fp, "iwp"), axn=fptr(fp, "axn"))
             # (P2) a REINDEX layer: waves 6 / 7 (idle through iq / iw) put the scorer's first page batch in LDS now
-            if ((ltab(fp, Ly, "lflags")() & fx.Int64(64)) != fx.Int64(0)) & (w >= 6):
-                SC.rx_prefill(cwith(c, ibound=ltab(fp, Ly, "ibound")(), ibat=ltab(fp, Ly, "ibat")(), icand=ltab(fp, Ly, "icand")(),
-                                    btab=ltab(fp, Ly, "btab")(), bstride=fx.Int32(ltab(fp, Ly, "bstride")()),
-                                    irpp=fx.Int32(ltab(fp, Ly, "irpp")())))
+            if fx.const_expr(not IDXF):   # (index_front: past C, below)
+                if ((ltab(fp, Ly, "lflags")() & fx.Int64(64)) != fx.Int64(0)) & (w >= 6):
+                    SC.rx_prefill(cwith(c, ibound=ltab(fp, Ly, "ibound")(), ibat=ltab(fp, Ly, "ibat")(), icand=ltab(fp, Ly, "icand")(),
+                                        btab=ltab(fp, Ly, "btab")(), bstride=fx.Int32(ltab(fp, Ly, "bstride")()),
+                                        irpp=fx.Int32(ltab(fp, Ly, "irpp")())))
             IS.stage_iq(ci)
             IS.stage_iw(ci)
             lfl1 = ltab(fp, Ly, "lflags")()
             hascomp = (lfl1 & fx.Int64(2)) != fx.Int64(0)
             r1 = (lfl1 & fx.Int64(4)) != fx.Int64(0)
-            if hascomp:
-                if fx.const_expr(Lx["MT"] == 1):   # (cgk) c1: the K slice over waves 4..7, the 4 partials summed in K order in LDS
+            if fx.const_expr(IDXF != 2):   # (index_front 2: the compressor GEMM past C, below)
+                if hascomp:
+                    if fx.const_expr(Lx["MT"] == 1):   # (cgk) c1: the K slice over waves 4..7, the 4 partials summed in K order in LDS
+                        CS.stage_cgemm_split(cwith(c, cwkv=ltab(fp, Ly, "cwkv")(), axn=fptr(fp, "axn"), cpart=fptr(fp, "cpart")), r1,
+                                             hx.epoch32(tep, Ly, 6))
+                    else:
+                        CS.stage_cgemm(cwith(c, cwkv=ltab(fp, Ly, "cwkv")(), axn=fptr(fp, "axn"), cpart=fptr(fp, "cpart")), r1)
+                    if fx.const_expr(Lx["MT"] == 1):   # (c1) the GEMM's wave counts itself (KV_CG): only the compressor rows wait
+                        if w == CS.CG_WAVE:
+                            hx.wait_storecnt0()
+                            if l == 0:
+                                hx.atomic_add(lc + i64(LY.KV_CG), 1)
+            if fx.const_expr(IDXF):
+                # (index_front) the iq / iw waves count KV_C now (the count below, moved: the same waves, each past its own
+                # s_wait_storecnt 0), then C on every wave: C runs while the other CTAs' iq / iw stores drain and the counts
+                # arrive; wave 3's KV_C poll and iquant follow C. The front waited for C's query-block tags and the CTA's
+                # barrier already (a2seen: C skips that wait). LDS (index_front_lds): C's partials [0, 8 KB) and its row
+                # sums are written past C's first CTA barrier, which every wave reaches past its front (the compressor
+                # GEMM's tags and partials at 488 .. 4096 are dead there); the scorer's first batch (rx_prefill) and
+                # iquant's words (504 / 508) are written past C's last CTA barrier, which orders its LDS reads before them
+                if (w == 0) | ((b < IS.IW_SLICES) & ((w == 1) | (w == 2))):
+                    hx.wait_storecnt0()
+                    if l == 0:
+                        hx.atomic_add(lc + i64(LY.KV_C), 1)
+                preCi = AS.stage_C_pre(cwith(c, **v3a))
+                stage_C(cwith(c, **v3a, preC=preCi, a2seen=True))
+                if ((ltab(fp, Ly, "lflags")() & fx.Int64(64)) != fx.Int64(0)) & (w >= 6):   # (P2) rx_prefill past C: C's first barrier does not wait for it
+                    SC.rx_prefill(cwith(c, ibound=ltab(fp, Ly, "ibound")(), ibat=ltab(fp, Ly, "ibat")(), icand=ltab(fp, Ly, "icand")(),
+                                        btab=ltab(fp, Ly, "btab")(), bstride=fx.Int32(ltab(fp, Ly, "bstride")()),
+                                        irpp=fx.Int32(ltab(fp, Ly, "irpp")())))
+            if fx.const_expr(IDXF == 2):   # (index_front 2) the compressor GEMM past C as well (as above)
+                if hascomp:
                     CS.stage_cgemm_split(cwith(c, cwkv=ltab(fp, Ly, "cwkv")(), axn=fptr(fp, "axn"), cpart=fptr(fp, "cpart")), r1,
                                          hx.epoch32(tep, Ly, 6))
-                else:
-                    CS.stage_cgemm(cwith(c, cwkv=ltab(fp, Ly, "cwkv")(), axn=fptr(fp, "axn"), cpart=fptr(fp, "cpart")), r1)
-                if fx.const_expr(Lx["MT"] == 1):   # (c1) the GEMM's wave counts itself (KV_CG): only the compressor rows wait
                     if w == CS.CG_WAVE:
                         hx.wait_storecnt0()
                         if l == 0:
@@ -877,7 +970,7 @@ def layer_part(E, Ly, part):
         # TARGET_FRONT handoff, read in place, and their A stage writes no engkv
         IQW = IS.iq_waves(Lx["MT"])       # iquant's waves a CTA (6 at c1: waves 6 / 7 prefill the REINDEX scorer's pages)
         NIQC = (TR * IS.HEADS + IQW - 1) // IQW   # the iquant CTAs (a (token, head) row a wave)
-        IQ_LCNT = 504                     # (c1 REINDEX) LDS: the CTA's iquant waves done (see below)
+        IQ_LCNT = IQ_WORDS                # (c1 REINDEX) LDS: the CTA's iquant waves done (see below)
         engent = (ltab(fp, Ly, "lflags")() & fx.Int64(S.ENG_ENTRY)) != fx.Int64(0)   # (every engentry row: its kv the entry's)
         if hx.unlikely(keepA & (isidx == (fx.Int32(0) != fx.Int32(0))) & (engent == (fx.Int32(0) != fx.Int32(0)))):
             handoff(lc + i64(LY.KV_C), t, True)
@@ -892,10 +985,11 @@ def layer_part(E, Ly, part):
                 # counts KV_CG for the compressor rows alone -- before, every CTA counted KV_C past a CTA barrier behind its
                 # GEMM (wave 3, ~10 us at ratio 2, ktrace L2 / L8 / L14), and the iquant CTAs waited for all 256
                 KVC_WAVES = CTAS + 2 * IS.IW_SLICES
-                if (w == 0) | ((b < IS.IW_SLICES) & ((w == 1) | (w == 2))):
-                    hx.wait_storecnt0()   # (this wave's iq / iw stores: device-scope exchange stores, complete before its count)
-                    if l == 0:
-                        hx.atomic_add(lc + i64(LY.KV_C), 1)
+                if fx.const_expr(not IDXF):   # (index_front: counted before C, above)
+                    if (w == 0) | ((b < IS.IW_SLICES) & ((w == 1) | (w == 2))):
+                        hx.wait_storecnt0()   # (this wave's iq / iw stores: device-scope exchange stores, complete before its count)
+                        if l == 0:
+                            hx.atomic_add(lc + i64(LY.KV_C), 1)
                 # c1 REINDEX: no CTA barrier around iquant (it waited for waves 6 / 7's page prefill, ktrace L24). Wave 3 (idle
                 # through iq / iw) polls KV_C for the CTA, acquires (the CTA's one acquire, as before its barrier), zeroes the
                 # CTA's iquant count (LDS IQ_LCNT) and posts the layer's tag (LDS IQ_LFLAG; both in the scorer's unused first
@@ -904,7 +998,7 @@ def layer_part(E, Ly, part):
                 # wave (192) starved the iq / iw waves' memory requests (~0.8 s, ktrace L24); 192 IQ_DONE atomics and an
                 # acquire a wave were +0.8 / +0.7 us at the scorer (ktrace L24-36). (C3) FULL the same
                 if b < NIQC:
-                    IQ_LFLAG = 508
+                    IQ_LFLAG = IQ_WORDS + 4
                     assert TR * 20 * 4 <= IQ_LCNT
                     iqtag = hx.epoch32(tep, Ly, 2)
                     if (w == 3) & (l == 0):

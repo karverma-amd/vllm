@@ -938,7 +938,9 @@ def stage_C(c):
         preQ, rcs = stage_C_pre(c)
     mi_p = fx.min(w % 3, I32(MT - 1))
     if fx.const_expr("a2flag" in c):   # (v3 e3) the q blocks of A2 (wave 0: 2 tags a lane)
-        hx.wait_tags_r(c["qr8"] + i64(A2_BASE), A2R, A2_TAG, QL // 32, c["a2tag"], w, l, 8)
+        if fx.const_expr("a2seen" not in c):   # (index_front) a2seen: the caller's index front waited for the same tags; the
+            # barrier below then orders the front's LDS (the compressor GEMM's partials / tags) before C's partials
+            hx.wait_tags_r(c["qr8"] + i64(A2_BASE), A2R, A2_TAG, QL // 32, c["a2tag"], w, l, 8)
         hx.bar()
     if w == 4:   # a spare wave (TP8: NJ == 1, waves 4..7 have no GEMV) sums the 40 blocks' row-sum shares into LDS before the epilogue's barrier
         ssl_ = a2_ss_red(c, a2_ss_ld(c))
@@ -1035,7 +1037,7 @@ def stage_C(c):
         hx.bar()
         if t == 0:
             hx.put(c["cflag"] + i64(b) * 8, I32(0), c["ctag"])
-    if fx.const_expr(C_EPI8(MT) and C_PAD > 0):   # (layout) the code the 8-wave A sums / C epilogue saved, skipped over:
+    if fx.const_expr(C_EPI8(MT) and C_PAD > 0 and "a2seen" not in c):   # (index_front: the indexer layers' copy of C, in the cold index block, needs no pad) (layout) the code the 8-wave A sums / C epilogue saved, skipped over:
         # every later stage at its former address (a branch over it, never executed)
         llvm.inline_asm(None, [], f"s_branch {C_PAD // 4 - 1}\n" + "s_nop 0\n" * (C_PAD // 4 - 1), "", has_side_effects=True)
 
